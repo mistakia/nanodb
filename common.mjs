@@ -15,25 +15,36 @@ const POST = (data) => ({
   }
 })
 
-const MAX_RETRIES = 6
 const RETRY_BACKOFF = 5000
 
-export const rpc_request = async ({ url, retries = 0, ...options }) => {
+export const rpc_request = async ({
+  url,
+  retries = 0,
+  timeout_ms = 50000,
+  max_retries = 0,
+  ...options
+}) => {
   try {
     if (retries > 0) {
       console.log(`retrying ${url}, retries: ${retries}`)
     }
-    return got(url, {
+    return await got(url, {
       ...options,
       timeout: {
-        request: 50000
+        request: timeout_ms
       }
     }).json()
   } catch (error) {
-    if (retries < MAX_RETRIES) {
+    if (retries < max_retries) {
       const wait_time = RETRY_BACKOFF * Math.pow(2, retries)
       await wait(wait_time)
-      return rpc_request({ url, retries: retries + 1, ...options })
+      return rpc_request({
+        url,
+        retries: retries + 1,
+        timeout_ms,
+        max_retries,
+        ...options
+      })
     } else {
       throw error
     }
@@ -57,14 +68,19 @@ export const getLedger = ({
   account = constants.BURN_ACCOUNT,
   count = 1,
   threshold = 100000000000000000,
+  pending = true,
+  representative = true,
+  weight = true,
   modified_since,
-  sorting
+  sorting,
+  timeout_ms,
+  max_retries
 }) => {
   const data = {
     action: 'ledger',
-    pending: true,
-    representative: true,
-    weight: true,
+    pending,
+    representative,
+    weight,
     account,
     threshold,
     count,
@@ -72,7 +88,7 @@ export const getLedger = ({
     sorting
   }
   const options = rpc_request_options(data)
-  return rpc_request(options)
+  return rpc_request({ ...options, timeout_ms, max_retries })
 }
 /* eslint-enable camelcase */
 

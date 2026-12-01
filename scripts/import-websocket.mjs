@@ -33,6 +33,15 @@ const election_info_queue = {}
 
 const MAX_BACKFILL_ITERATIONS = 500
 
+// catch-up walks of the node ledger (see catch_up_accounts)
+const CATCH_UP_MARGIN_SECONDS = 900
+const CATCH_UP_RETRY_DELAY_MS = 300000
+const CATCH_UP_HOURLY_MINUTE = 45
+const LEDGER_REQUEST_TIMEOUT_MS = 600000
+
+// accounts whose backfill threw or aborted, re-checked by the next catch-up
+const failed_backfill_accounts = new Set()
+
 const update_account = async ({ account, account_info, block_count }) => {
   let cursor = account_info.frontier
   const height = Number(account_info.block_count)
@@ -43,9 +52,10 @@ const update_account = async ({ account, account_info, block_count }) => {
     iterations++
 
     if (iterations > MAX_BACKFILL_ITERATIONS) {
-      logger(
-        `ERROR: backfill for ${account} exceeded ${MAX_BACKFILL_ITERATIONS} iterations (height: ${height}, count: ${block_count}), aborting`
+      console.error(
+        `backfill for ${account} exceeded ${MAX_BACKFILL_ITERATIONS} iterations (height: ${height}, count: ${block_count}), aborting`
       )
+      failed_backfill_accounts.add(account)
       break
     }
 
@@ -88,13 +98,14 @@ const update_account = async ({ account, account_info, block_count }) => {
     const result = await db('blocks')
       .count('* as block_count')
       .where({ account })
-    block_count = result[0].block_count
+    block_count = Number(result[0].block_count)
 
     // Detect stalled progress (count not increasing despite inserting blocks)
     if (block_count <= prev_block_count && blockInserts.length > 0) {
-      logger(
-        `ERROR: block_count not increasing for ${account} (stuck at ${block_count} after inserting ${blockInserts.length} blocks), possible index corruption -- aborting`
+      console.error(
+        `block_count not increasing for ${account} (stuck at ${block_count} after inserting ${blockInserts.length} blocks), possible index corruption, aborting`
       )
+      failed_backfill_accounts.add(account)
       break
     }
     prev_block_count = block_count
@@ -102,6 +113,16 @@ const update_account = async ({ account, account_info, block_count }) => {
 
   logger(`finished processing blocks for ${account}`)
 }
+
+const queue_backfill = ({ account, account_info, block_count }) =>
+  account_update_queue.add(async () => {
+    try {
+      await update_account({ account, account_info, block_count })
+    } catch (error) {
+      console.error(`backfill for ${account} failed: ${error.message}`)
+      failed_backfill_accounts.add(account)
+    }
+  })
 
 /* const check_account = async (account) => {
  *   logger(`processing account ${account}`)
@@ -230,24 +251,32 @@ const save_frontiers = async () => {
   // clear frontiers queue
   frontiers_queue = {}
 
-  const account_inserts = []
-  for (const account of accounts) {
-    const account_info = await getAccountInfo({ account })
-    if (account_info.error) continue
-    const key = nanocurrency.derivePublicKey(account)
-    account_inserts.push({
-      key,
-      account,
-      ...formatAccountInfo(account_info)
-    })
-  }
+  try {
+    const account_inserts = []
+    for (const account of accounts) {
+      const account_info = await getAccountInfo({ account })
+      if (account_info.error) continue
+      const key = nanocurrency.derivePublicKey(account)
+      account_inserts.push({
+        key,
+        account,
+        ...formatAccountInfo(account_info)
+      })
+    }
 
-  if (account_inserts.length) {
-    logger(`saving ${account_inserts.length} accounts`)
-    await db('accounts').insert(account_inserts).onConflict('account').merge()
+    if (account_inserts.length) {
+      logger(`saving ${account_inserts.length} accounts`)
+      await db('accounts').insert(account_inserts).onConflict('account').merge()
+    }
+  } catch (error) {
+    console.error(`Error saving frontiers: ${error.message}`)
+    // Re-add the accounts to the queue to try again
+    for (const account of accounts) {
+      frontiers_queue[account] = true
+    }
+  } finally {
+    setTimeout(save_frontiers, 60000)
   }
-
-  setTimeout(save_frontiers, 60000)
 }
 
 const ws = new ReconnectingWebSocket(config.websocketAddress, [], {
@@ -269,12 +298,13 @@ ws.onopen = () => {
   }
   ws.send(JSON.stringify(subscription))
 
-  setTimeout(save_blocks, 20000)
-  setTimeout(save_frontiers, 60000)
+  catch_up_accounts({ trigger: 'connect' })
 }
 
 ws.onclose = () => {
   logger('disconnected')
+  // confirmations are missed from here until the next connect
+  lower_catch_up_since(dayjs().unix() - CATCH_UP_MARGIN_SECONDS)
 }
 
 ws.onerror = (err) => {
@@ -304,81 +334,198 @@ ws.onmessage = (msg) => {
   }
 }
 
-// scan accounts to find ones with missing blocks in database
-let scan_cursor_account = constants.BURN_ACCOUNT
-let scan_index = 0
-let last_full_scan_time = dayjs().subtract(6, 'hours').unix() // Initialize with 6 hours prior
+// Catch-up walks of the node ledger find accounts whose blocks the websocket
+// missed. A `ledger` call with `modified_since` walks the node's whole accounts
+// table however small `count` is, so walks run only on connect, hourly and on
+// retry, one at a time.
+//
+// catch_up_since is the pending window start in unix seconds, or null when
+// nothing is pending. It only ever moves earlier until a run takes it.
+let catch_up_since = null
+let catch_up_watermark_loaded = false
+let last_catch_up_started_at = null
+let catch_up_in_flight = false
+let catch_up_rerun_requested = false
+let catch_up_rerun_trigger = null
+let catch_up_retry_timer = null
 
-const scan_accounts = async () => {
-  try {
-    // scan accounts later if queue is full
-    if (account_update_queue.size > 1000) {
-      setTimeout(scan_accounts, 20000)
-      return
-    }
+const lower_catch_up_since = (since) => {
+  catch_up_since =
+    catch_up_since === null ? since : Math.min(catch_up_since, since)
+}
 
-    logger(
-      `Scanning accounts from ${scan_index} to ${
-        scan_index + ACCOUNTS_BATCH_SIZE
-      } (${scan_cursor_account})`
+const take_catch_up_since = async () => {
+  if (!catch_up_watermark_loaded) {
+    const rows = await db('blocks').max(
+      'local_timestamp as max_local_timestamp'
     )
-
-    const modified_since_time = last_full_scan_time - 900 // 15 minutes before the last full scan
-    const { accounts } = await getLedger({
-      count: ACCOUNTS_BATCH_SIZE,
-      modified_since: modified_since_time,
-      account: scan_cursor_account
-    })
-
-    const addresses = Object.keys(accounts)
-    const address_count = addresses.length
-    logger(`${address_count} accounts returned`)
-
-    let stale_count = 0
-
-    for (const address of addresses) {
-      const result = await db('blocks')
-        .count('* as block_count')
-        .where({ account: address })
-      if (!result.length) {
-        continue
-      }
-
-      const { block_count } = result[0]
-      const height = Number(accounts[address].block_count)
-
-      if (block_count < height) {
-        stale_count += 1
-        account_update_queue.add(() =>
-          update_account({
-            account: address,
-            account_info: accounts[address],
-            block_count
-          })
-        )
-      }
+    const max_local_timestamp = rows[0].max_local_timestamp
+    if (max_local_timestamp === null || max_local_timestamp === undefined) {
+      console.error(
+        'catch-up skipped: blocks is empty, no watermark to start from'
+      )
+      return null
     }
+    lower_catch_up_since(Number(max_local_timestamp) - CATCH_UP_MARGIN_SECONDS)
+    catch_up_watermark_loaded = true
+  }
 
-    logger(`found ${stale_count} stale accounts to update`)
+  if (catch_up_since === null && last_catch_up_started_at !== null) {
+    catch_up_since = last_catch_up_started_at - CATCH_UP_MARGIN_SECONDS
+  }
 
-    scan_index += ACCOUNTS_BATCH_SIZE
-    scan_cursor_account = addresses[address_count - 1]
+  const since = catch_up_since
+  catch_up_since = null
+  return since
+}
 
-    if (address_count !== ACCOUNTS_BATCH_SIZE) {
-      logger('scan complete, resetting cursor')
+const schedule_catch_up_retry = () => {
+  if (catch_up_retry_timer) return
+  catch_up_retry_timer = setTimeout(() => {
+    catch_up_retry_timer = null
+    catch_up_accounts({ trigger: 'retry' })
+  }, CATCH_UP_RETRY_DELAY_MS)
+}
 
-      // reached the end, reset cursor and update last full scan time
-      scan_index = 0
-      scan_cursor_account = constants.BURN_ACCOUNT
-      last_full_scan_time = dayjs().unix() // Update the last full scan time to now
+// queue a backfill for each account whose frontier block is missing from the database
+const queue_accounts_behind = async (account_infos) => {
+  const addresses = Object.keys(account_infos)
+  if (!addresses.length) return 0
+
+  const frontiers = addresses.map((address) => account_infos[address].frontier)
+  const rows = await db('blocks').select('hash').whereIn('hash', frontiers)
+  const saved_frontiers = new Set(rows.map((row) => row.hash))
+
+  let behind_count = 0
+  for (const address of addresses) {
+    const account_info = account_infos[address]
+    if (saved_frontiers.has(account_info.frontier)) continue
+
+    const result = await db('blocks')
+      .count('* as block_count')
+      .where({ account: address })
+    const block_count = Number(result[0].block_count)
+    if (block_count < Number(account_info.block_count)) {
+      behind_count += 1
+      queue_backfill({ account: address, account_info, block_count })
     }
+  }
 
-    setTimeout(scan_accounts, 5000)
+  return behind_count
+}
+
+const catch_up_accounts = async ({ trigger }) => {
+  if (catch_up_in_flight) {
+    catch_up_rerun_requested = true
+    catch_up_rerun_trigger = trigger
+    return
+  }
+  catch_up_in_flight = true
+
+  const started_at = dayjs().unix()
+  let since = null
+
+  try {
+    since = await take_catch_up_since()
+    if (since === null) return
+
+    const walk_started_ms = Date.now()
+    const walked_accounts = new Set()
+    let cursor = constants.BURN_ACCOUNT
+    let pages = 0
+    let accounts_returned = 0
+    let accounts_behind = 0
+
+    while (true) {
+      const response = await getLedger({
+        account: cursor,
+        count: ACCOUNTS_BATCH_SIZE,
+        modified_since: since,
+        threshold: 0,
+        pending: false,
+        representative: false,
+        weight: false,
+        timeout_ms: LEDGER_REQUEST_TIMEOUT_MS,
+        max_retries: 0
+      })
+      if (response.error) {
+        throw new Error(`ledger rpc error: ${response.error}`)
+      }
+      pages += 1
+
+      const accounts = response.accounts || {}
+      const page_addresses = Object.keys(accounts)
+
+      // the start account comes back as the first row of the next page
+      const page_account_infos = {}
+      for (const address of page_addresses) {
+        if (address === cursor && pages > 1) continue
+        page_account_infos[address] = accounts[address]
+        walked_accounts.add(address)
+      }
+      accounts_returned += Object.keys(page_account_infos).length
+      accounts_behind += await queue_accounts_behind(page_account_infos)
+
+      if (page_addresses.length < ACCOUNTS_BATCH_SIZE) break
+      cursor = page_addresses[page_addresses.length - 1]
+    }
+    const walk_duration_s = (Date.now() - walk_started_ms) / 1000
+
+    // re-check accounts whose earlier backfill failed and the walk did not cover
+    const failed_accounts = [...failed_backfill_accounts].filter(
+      (account) => !walked_accounts.has(account)
+    )
+    failed_backfill_accounts.clear()
+    const failed_account_infos = {}
+    for (const account of failed_accounts) {
+      const account_info = await getAccountInfo({ account })
+      if (account_info.error) continue
+      failed_account_infos[account] = account_info
+    }
+    const failed_backfills_retried =
+      await queue_accounts_behind(failed_account_infos)
+
+    const drain_started_ms = Date.now()
+    await account_update_queue.onIdle()
+    const drain_duration_s = (Date.now() - drain_started_ms) / 1000
+
+    last_catch_up_started_at = started_at
+    console.log(
+      `catch-up complete: trigger=${trigger} since=${dayjs
+        .unix(since)
+        .toISOString()} pages=${pages} accounts_returned=${accounts_returned} accounts_behind=${accounts_behind} failed_backfills_retried=${failed_backfills_retried} failed_backfills_pending=${
+        failed_backfill_accounts.size
+      } walk_s=${walk_duration_s.toFixed(1)} drain_s=${drain_duration_s.toFixed(
+        1
+      )}`
+    )
   } catch (error) {
-    logger(`Error scanning accounts: ${error.message}`)
-    setTimeout(scan_accounts, 20000) // Retry after a delay in case of error
+    if (since !== null) lower_catch_up_since(since)
+    console.error(
+      `catch-up failed: trigger=${trigger} error=${error.message}, retrying in ${
+        CATCH_UP_RETRY_DELAY_MS / 1000
+      }s`
+    )
+    schedule_catch_up_retry()
+  } finally {
+    catch_up_in_flight = false
+    if (catch_up_rerun_requested) {
+      catch_up_rerun_requested = false
+      catch_up_accounts({ trigger: catch_up_rerun_trigger })
+    }
   }
 }
 
-// initiate initial scan
-scan_accounts()
+const schedule_hourly_catch_up = () => {
+  const now = dayjs()
+  let next_run = now.minute(CATCH_UP_HOURLY_MINUTE).second(0).millisecond(0)
+  if (!next_run.isAfter(now)) next_run = next_run.add(1, 'hour')
+  setTimeout(() => {
+    catch_up_accounts({ trigger: 'hourly' })
+    schedule_hourly_catch_up()
+  }, next_run.diff(now))
+}
+
+schedule_hourly_catch_up()
+setTimeout(save_blocks, 20000)
+setTimeout(save_frontiers, 60000)
