@@ -14,7 +14,6 @@ module.exports = {
       name: 'nanodb-sync-websocket',
       script: 'scripts/import-websocket.mjs',
       cwd: '/home/user/projects/nanodb',
-      watch: '.',
       env_production: {
         NODE_ENV: 'production'
       },
