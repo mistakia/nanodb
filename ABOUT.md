@@ -17,10 +17,13 @@ observations:
     scheduled-command/monitoring/check-nanodb-api.md.
   - >-
     [incident] 2026-09-29 Blocks carried no election_info from 2026-07-30 (and 2026-06-16 to
-    2026-07-12), zeroing /api/blocks/confirmed/summary: Nano V27.1 builds each confirmation message
+    2026-07-12), zeroing /api/blocks/confirmed/summary: pre-V28.2 Nano built each confirmation message
     once from the first subscribed session's options, and base-api's confirmation-subscriber omitted
     include_election_info, so nanodb lost it whenever that session sat ahead in the node's list.
-    Fixed in base 554aa4a05; election data before the fix is unrecoverable.
+    Fixed in base 554aa4a05; election data before the fix is unrecoverable. Since V28.2 the node
+    builds each confirmation message per-session from that session's own options, so the
+    first-subscriber coupling no longer exists; confirmation-subscriber.mjs keeps include_election_info
+    true for its own messages.
   - >-
     [gotcha] 2026-09-29 Restarting base-api did not restore election_info: the node kept 13
     half-open websocket sessions from old base-api connections (account-filtered, so never written
