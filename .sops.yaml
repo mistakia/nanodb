@@ -4,6 +4,13 @@
 # config, encrypted to the database host's age recipient. The private identity
 # lives on that host at ~/.config/sops/age/keys.txt; this file records only the
 # public recipient. Edit with `sops config.production.json` on the host.
+
+# Public recipients, one anchor per host, named in the rules by alias.
+# `base secrets recipients sync` rewrites the values from
+# data/homelab/age-recipients.yaml.
+recipients:
+  database: &database age1jxdryhtc005svt4ea7nm326hvmelkw8zjrz2enagukwp7gxng9qspsjejv
 creation_rules:
   - path_regex: config\.production\.json$
-    age: age1jxdryhtc005svt4ea7nm326hvmelkw8zjrz2enagukwp7gxng9qspsjejv
+    key_groups:
+      - age: [*database]
