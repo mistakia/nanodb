@@ -28,4 +28,4 @@ recipients:
 creation_rules:
   - path_regex: config\.production\.json$
     key_groups:
-      - age: [*database]
+      - age: [*database-post-quantum]
