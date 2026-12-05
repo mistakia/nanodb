@@ -107,6 +107,11 @@ const createServer = () => {
 }
 
 const server = createServer()
+// Idle keep-alive sockets outlive nano-community's nanodb agent (60 s idle),
+// so the client always closes first and never reuses a socket the server
+// has just closed. headersTimeout must exceed keepAliveTimeout.
+server.keepAliveTimeout = 65000
+server.headersTimeout = 66000
 const wss = new WebSocketServer({ noServer: true })
 
 server.on('upgrade', async (request, socket, head) => {
