@@ -43,6 +43,12 @@ observations:
     [declassification] Released to public (required = ∅) via base entity visibility set: Operator
     approved 2026-10-06: clean context-file tranche (classifier clean + recheck confirm), public
     tier.
+  - >-
+    [incident] 2026-11-07 17:15-17:36 the /api/nanodb/blocks/unconfirmed/summary route 500d then
+    hung (probed by check-nanodb-api #150334) while nanodb-api on database host logged
+    KnexTimeoutError pool-full from the /stats live-only path (stats.mjs:184, sql undefined); route
+    recovered on its own by 17:36 and the signal resolved; the other 8 routes stayed up. Latent:
+    Postgres pool exhaustion in nanodb-api may recur under a stats computation.
 owner_identity_uri: user:identity/trashman.md
 public_read: true
 relations:
@@ -50,7 +56,7 @@ relations:
 tags:
   - user:tag/nanodb-project.md
   - user:tag/nano-cryptocurrency.md
-updated_at: '2026-09-29T18:33:55.597Z'
+updated_at: '2026-11-07T19:38:07.242Z'
 visibility_analyzed_at: '2026-10-07T01:22:59.169Z'
 ---
 
