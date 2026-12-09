@@ -72,6 +72,9 @@ const walk_node_accounts = async ({ min_balance }) => {
     for (const address of addresses) {
       accounts.set(address, page[address])
     }
+    logger(
+      `ledger page ${pages}: ${addresses.length} accounts, total ${accounts.size}`
+    )
 
     if (addresses.length < LEDGER_PAGE_SIZE) break
     cursor = addresses[addresses.length - 1]
@@ -185,5 +188,9 @@ if (isMain(import.meta.url)) {
   } catch (error) {
     console.error(error)
     process.exitCode = 1
+  } finally {
+    // Knex keeps the event loop alive through its pool, so a run that finishes
+    // its work would otherwise hang open holding a database connection.
+    await db.destroy()
   }
 }
