@@ -25,7 +25,12 @@ describe('API /accounts/delegators', () => {
     await knex('accounts').insert([
       { account: BELOW_FLOOR, representative: REPRESENTATIVE, balance: '999' },
       { account: AT_FLOOR, representative: REPRESENTATIVE, balance: FLOOR },
-      { account: ABOVE_FLOOR, representative: REPRESENTATIVE, balance: '2000' }
+      // Numerically above the 1 Nano (10^30 raw) floor.
+      {
+        account: ABOVE_FLOOR,
+        representative: REPRESENTATIVE,
+        balance: '2000000000000000000000000000000'
+      }
     ])
   })
 
