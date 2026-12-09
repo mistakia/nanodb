@@ -2,6 +2,7 @@ import express from 'express'
 
 import send from './send.mjs'
 import unconfirmed from './unconfirmed.mjs'
+import delegators from './delegators.mjs'
 import account_routes from './account/index.mjs'
 
 const router = express.Router({ mergeParams: true })
@@ -117,6 +118,7 @@ router.get('/?', async (req, res) => {
 
 router.use('/send', send)
 router.use('/unconfirmed', unconfirmed)
+router.use('/delegators', delegators)
 
 router.use('/:address', account_routes)
 

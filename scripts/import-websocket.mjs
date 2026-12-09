@@ -18,6 +18,7 @@ import {
 } from '#common'
 import config from '#config'
 import db from '#db'
+import { save_account_infos } from './lib/upsert-accounts.mjs'
 
 const logger = debug('ws')
 
@@ -443,7 +444,7 @@ const catch_up_accounts = async ({ trigger }) => {
         modified_since: since,
         threshold: 0,
         pending: false,
-        representative: false,
+        representative: true,
         weight: false,
         timeout_ms: LEDGER_REQUEST_TIMEOUT_MS,
         max_retries: 0
@@ -465,6 +466,13 @@ const catch_up_accounts = async ({ trigger }) => {
       }
       accounts_returned += Object.keys(page_account_infos).length
       accounts_behind += await queue_accounts_behind(page_account_infos)
+
+      // Refresh the accounts row for every account the walk returned, not only
+      // the ones behind on blocks. The window is the set that changed since the
+      // last run, so this repairs an account whose save_frontiers account_info
+      // was dropped; the frontier-first block check never notices that case
+      // because the block itself arrived.
+      await save_account_infos(page_account_infos)
 
       if (page_addresses.length < ACCOUNTS_BATCH_SIZE) break
       cursor = page_addresses[page_addresses.length - 1]
