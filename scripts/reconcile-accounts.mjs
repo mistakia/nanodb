@@ -3,7 +3,7 @@ import yargs from 'yargs'
 import { hideBin } from 'yargs/helpers'
 
 import constants from '#constants'
-import { getAccountInfo, getLedger } from '#common'
+import { getAccountInfo, getLedger, isMain } from '#common'
 import db from '#db'
 import {
   build_account_row,
@@ -179,9 +179,11 @@ const main = async () => {
   }
 }
 
-try {
-  await main()
-} catch (error) {
-  console.error(error)
-  process.exitCode = 1
+if (isMain(import.meta.url)) {
+  try {
+    await main()
+  } catch (error) {
+    console.error(error)
+    process.exitCode = 1
+  }
 }
