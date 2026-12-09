@@ -1,14 +1,18 @@
 /* global describe it */
 import chai from 'chai'
 
-import { compare_account } from '../scripts/reconcile-accounts.mjs'
+import {
+  compare_account,
+  count_mismatches
+} from '../scripts/reconcile-accounts.mjs'
 
 const expect = chai.expect
 
 const base_row = {
   account: 'nano_1111111111111111111111111111111111111111111111111111hifc8npp',
   balance: '1000',
-  representative: 'nano_3omug9sbu18hq7s64nktje1xprs14rknehsnbnuf9kqu677fqdqme4cwn9kr',
+  representative:
+    'nano_3omug9sbu18hq7s64nktje1xprs14rknehsnbnuf9kqu677fqdqme4cwn9kr',
   frontier: 'AA'.repeat(32)
 }
 
@@ -38,7 +42,11 @@ describe('reconcile-accounts compare_account', () => {
   it('detects a representative change', () => {
     const result = compare_account({
       nanodb_row: base_row,
-      node_info: { ...base_row, representative: 'nano_3jwrszth46rk1mu7rmb4rhm54us8yg1gw3ipodftqtikf5yqdyr7471nsg1k' }
+      node_info: {
+        ...base_row,
+        representative:
+          'nano_3jwrszth46rk1mu7rmb4rhm54us8yg1gw3ipodftqtikf5yqdyr7471nsg1k'
+      }
     })
     expect(result.representative_changed).to.equal(true)
     expect(result.changed).to.equal(true)
@@ -51,5 +59,20 @@ describe('reconcile-accounts compare_account', () => {
     })
     expect(result.frontier_changed).to.equal(true)
     expect(result.changed).to.equal(true)
+  })
+})
+
+describe('reconcile-accounts count_mismatches', () => {
+  it('sums membership and field mismatches, ignoring write counts', () => {
+    expect(
+      count_mismatches({
+        node_only: 1,
+        nanodb_only: 2,
+        balance_mismatches: 3,
+        representative_mismatches: 4,
+        frontier_mismatches: 5,
+        rows_to_write: 99
+      })
+    ).to.equal(15)
   })
 })

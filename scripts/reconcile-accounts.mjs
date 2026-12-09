@@ -25,7 +25,8 @@ const normalize_balance = (value) =>
 // account. Returns the fields that differ.
 export const compare_account = ({ nanodb_row, node_info }) => {
   const balance_changed =
-    normalize_balance(nanodb_row.balance) !== normalize_balance(node_info.balance)
+    normalize_balance(nanodb_row.balance) !==
+    normalize_balance(node_info.balance)
   const representative_changed =
     (nanodb_row.representative ?? null) !== (node_info.representative ?? null)
   const frontier_changed =
@@ -148,6 +149,13 @@ const reconcile = async ({ min_balance, apply }) => {
   return counts
 }
 
+export const count_mismatches = (counts) =>
+  counts.node_only +
+  counts.nanodb_only +
+  counts.balance_mismatches +
+  counts.representative_mismatches +
+  counts.frontier_mismatches
+
 const main = async () => {
   const argv = yargs(hideBin(process.argv)).argv
   const apply = Boolean(argv.apply)
@@ -171,14 +179,20 @@ const main = async () => {
     )}`
   )
 
+  // The node walk and the nanodb read are minutes apart on a live ledger, so
+  // accounts that transact in between always show as a handful of mismatches.
+  // Parity means the count stays at that level; --tolerance sets how many to
+  // accept (default 0, strict).
   if (check) {
-    const mismatched =
-      counts.node_only +
-      counts.nanodb_only +
-      counts.balance_mismatches +
-      counts.representative_mismatches +
-      counts.frontier_mismatches
-    if (mismatched > 0) process.exitCode = 1
+    const tolerance = Number(argv.tolerance ?? 0)
+    if (!Number.isInteger(tolerance) || tolerance < 0) {
+      throw new Error('tolerance must be a non-negative integer')
+    }
+    const mismatched = count_mismatches(counts)
+    console.log(
+      `reconcile check: ${mismatched} mismatches, tolerance ${tolerance}`
+    )
+    if (mismatched > tolerance) process.exitCode = 1
   }
 }
 
