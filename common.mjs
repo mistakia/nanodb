@@ -122,6 +122,7 @@ export const getAccountHistory = ({
   count = 1,
   offset,
   reverse = false,
+  raw = false,
   timeout_ms,
   max_retries
 }) => {
@@ -130,7 +131,8 @@ export const getAccountHistory = ({
     account,
     count,
     offset,
-    reverse
+    reverse,
+    raw
   }
   const options = rpc_request_options(data)
   return rpc_request({ ...options, timeout_ms, max_retries })

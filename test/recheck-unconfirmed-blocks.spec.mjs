@@ -329,4 +329,33 @@ describe('recheck-unconfirmed-blocks', () => {
     )
     expect(result.counts.blocks_checked_count).to.equal(0)
   })
+
+  it('checks the deadline between fork proofs', async () => {
+    const confirmed = make_row({ label: 'k1' })
+    const missing = make_row({ label: 'k2', height: 7 })
+    const store = make_store()
+    let now = 0
+    const rpc = make_rpc({
+      states: { [confirmed.hash]: 'confirmed', [missing.hash]: 'missing' },
+      accounts: { [ACCOUNT_A]: { confirmed_height: 10, hash_by_height: {} } }
+    })
+    const blocks_info = rpc.blocks_info
+    rpc.blocks_info = async (args) => {
+      const response = await blocks_info(args)
+      now = 2
+      return response
+    }
+    const result = await run({
+      rows: [confirmed, missing],
+      rpc,
+      store,
+      deadline_ms: 1,
+      clock_ms: () => now
+    })
+    expect(rpc.calls.account_info).to.equal(0)
+    expect(store.marked).to.deep.equal([confirmed.hash])
+    expect(result.failure_reason).to.equal(
+      FAILURE_REASONS.run_deadline_exceeded
+    )
+  })
 })

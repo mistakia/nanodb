@@ -98,7 +98,7 @@ router.get('/?', async (req, res) => {
     // Derived from blocks WHERE confirmed = 0, the same set the summary
     // routes count, so the list agrees with them by construction. One row per
     // account: its unconfirmed block count and its lowest-height unconfirmed
-    // block.
+    // block (hash breaks a tie when both sides of a fork are stored).
     const unconfirmed = db('blocks')
       .distinctOn('account')
       .select(
@@ -110,7 +110,11 @@ router.get('/?', async (req, res) => {
         'hash as oldest_unconfirmed_block_hash'
       )
       .where('confirmed', 0)
-      .orderBy([{ column: 'account' }, { column: 'height' }])
+      .orderBy([
+        { column: 'account' },
+        { column: 'height' },
+        { column: 'hash' }
+      ])
 
     const query = db
       .from(unconfirmed.as('unconfirmed'))

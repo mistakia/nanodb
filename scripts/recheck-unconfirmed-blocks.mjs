@@ -187,6 +187,12 @@ export const recheck_unconfirmed_blocks = async ({
     unconfirmed_rows.push(...classified.unconfirmed_rows)
 
     for (const row of classified.missing_rows) {
+      // Fork proofs cost up to two calls a row, so the deadline is checked
+      // here too; an unchecked missing row is left for the next run.
+      if (clock_ms() > deadline_ms) {
+        deadline_exceeded = true
+        break
+      }
       if (!account_info_cache.has(row.account)) {
         const account_info = await call_node(() =>
           rpc.account_info({ account: row.account })
@@ -218,6 +224,7 @@ export const recheck_unconfirmed_blocks = async ({
         unresolved_rows.push(row)
       }
     }
+    if (deadline_exceeded) break
   }
 
   const guard_tripped =
@@ -235,9 +242,17 @@ export const recheck_unconfirmed_blocks = async ({
   }
 
   const remaining_rows = [...unconfirmed_rows, ...unresolved_rows]
-  const oldest_local_timestamp = remaining_rows.length
-    ? Math.min(...remaining_rows.map((row) => row.local_timestamp))
-    : null
+  // A loop, not Math.min(...rows): spreading a large backlog overflows the
+  // call stack.
+  let oldest_local_timestamp = null
+  for (const row of remaining_rows) {
+    if (
+      oldest_local_timestamp === null ||
+      row.local_timestamp < oldest_local_timestamp
+    ) {
+      oldest_local_timestamp = row.local_timestamp
+    }
+  }
   const oldest_unconfirmed_block_age_seconds =
     oldest_local_timestamp === null ? 0 : now_seconds - oldest_local_timestamp
 
@@ -344,6 +359,7 @@ const node_rpc = {
       count: 1,
       offset,
       reverse: true,
+      raw: true,
       timeout_ms: RPC_TIMEOUT_MS,
       max_retries: RPC_MAX_RETRIES
     })
@@ -408,10 +424,19 @@ const main = async () => {
     exit_code = 1
   }
 
-  await db.destroy()
+  try {
+    await db.destroy()
+  } catch (error) {
+    await write_line(process.stderr, error.stack || error.message)
+  }
   process.exit(exit_code)
 }
 
 if (isMain(import.meta.url)) {
-  main()
+  main().catch((error) => {
+    process.stderr.write(
+      `${error.stack || error.message}\nJOB_FAILURE_REASON: unexpected error: ${error.message}\n`,
+      () => process.exit(1)
+    )
+  })
 }
