@@ -95,43 +95,46 @@ router.get('/?', async (req, res) => {
       return res.status(200).send(cached_data)
     }
 
-    // get a list of accounts where the confirmation height does not equal the block height
-    // Updated to use the correct column names based on the database schema and modified to left join in case the block is missing
-    const query = db('accounts as acc')
-      .leftJoin('blocks as blk', function () {
-        this.on('acc.account', '=', 'blk.account').andOn(
-          'acc.confirmation_height',
-          '=',
-          db.raw('blk.height + 1')
-        )
-      })
-      .leftJoin('blocks as blk2', function () {
-        this.on('acc.account', '=', 'blk2.account').andOn(
-          'acc.confirmation_height',
-          '=',
-          'blk2.height'
-        )
-      })
+    // Derived from blocks WHERE confirmed = 0, the same set the summary
+    // routes count, so the list agrees with them by construction. One row per
+    // account: its unconfirmed block count and its lowest-height unconfirmed
+    // block (hash breaks a tie when both sides of a fork are stored).
+    const unconfirmed = db('blocks')
+      .distinctOn('account')
       .select(
-        'acc.account',
+        'account',
         db.raw(
-          'acc.block_count - acc.confirmation_height as unconfirmed_blocks'
+          'count(*) over (partition by account)::integer as unconfirmed_blocks'
         ),
-        'blk.local_timestamp as oldest_unconfirmed_block_timestamp',
-        'blk.hash as oldest_unconfirmed_block_hash',
-        'blk2.local_timestamp as newest_confirmed_block_timestamp',
-        'blk2.hash as newest_confirmed_block_hash'
+        'local_timestamp as oldest_unconfirmed_block_timestamp',
+        'hash as oldest_unconfirmed_block_hash'
       )
-      .where('acc.confirmation_height', '!=', db.raw('acc.block_count'))
+      .where('confirmed', 0)
+      .orderBy([
+        { column: 'account' },
+        { column: 'height' },
+        { column: 'hash' }
+      ])
+
+    const query = db
+      .from(unconfirmed.as('unconfirmed'))
+      .select('unconfirmed.*')
       .orderBy(sort_by, sort_order)
+      .orderBy('unconfirmed.account', 'asc')
       .limit(limit)
       .offset(offset)
 
+    // The balance filters read the account's balance from the accounts table,
+    // so an account with no accounts row is listed only when neither filter
+    // is set.
+    if (balance_min || balance_max) {
+      query.join('accounts', 'accounts.account', 'unconfirmed.account')
+    }
     if (balance_min) {
-      query.andWhere('acc.balance', '>=', balance_min)
+      query.andWhere('accounts.balance', '>=', balance_min)
     }
     if (balance_max) {
-      query.andWhere('acc.balance', '<=', balance_max)
+      query.andWhere('accounts.balance', '<=', balance_max)
     }
 
     const rows = await query

@@ -49,6 +49,7 @@ data/                  # Snapshots
 
 - Ledger importer from lmdb (node's native store)
 - Real-time websocket importer with an hourly `ledger` catch-up that also upserts each walked account's `accounts` row, so balances, representatives and frontiers stay current without a separate delegation walk
+- Five-minute unconfirmed-block recheck (`scripts/recheck-unconfirmed-blocks.mjs`, cron): marks node-confirmed `confirmed = 0` rows, archives and deletes proven lost forks under a 100-row guard, and fails on a block unconfirmed over 24 hours
 - Multi-format exporters: MySQL, PostgreSQL, Neo4j, Parquet
 - REST API for ledger state queries, including the cursor-paged `/api/accounts/delegators` set
 - Nano IPFS-Log spec implementation (IPFS/IPLD ledger exploration)

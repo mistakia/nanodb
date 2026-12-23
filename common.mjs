@@ -92,7 +92,7 @@ export const getLedger = ({
 }
 /* eslint-enable camelcase */
 
-export const getBlocksInfo = ({ hashes }) => {
+export const getBlocksInfo = ({ hashes, timeout_ms, max_retries }) => {
   const data = {
     action: 'blocks_info',
     include_not_found: true,
@@ -101,10 +101,10 @@ export const getBlocksInfo = ({ hashes }) => {
     hashes
   }
   const options = rpc_request_options(data)
-  return rpc_request(options)
+  return rpc_request({ ...options, timeout_ms, max_retries })
 }
 
-export const getAccountInfo = ({ account }) => {
+export const getAccountInfo = ({ account, timeout_ms, max_retries }) => {
   const data = {
     action: 'account_info',
     account,
@@ -114,7 +114,28 @@ export const getAccountInfo = ({ account }) => {
     include_confirmed: true
   }
   const options = rpc_request_options(data)
-  return rpc_request(options)
+  return rpc_request({ ...options, timeout_ms, max_retries })
+}
+
+export const getAccountHistory = ({
+  account,
+  count = 1,
+  offset,
+  reverse = false,
+  raw = false,
+  timeout_ms,
+  max_retries
+}) => {
+  const data = {
+    action: 'account_history',
+    account,
+    count,
+    offset,
+    reverse,
+    raw
+  }
+  const options = rpc_request_options(data)
+  return rpc_request({ ...options, timeout_ms, max_retries })
 }
 
 export const getChain = ({ block, count }) => {
