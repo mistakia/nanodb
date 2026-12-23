@@ -1,0 +1,417 @@
+// Rechecks every block nanodb holds as unconfirmed (confirmed = 0) against
+// the node, so the unconfirmed set tracks the node instead of whatever
+// blocks_info said at write time.
+//
+// - confirmed on the node: marked confirmed = 1
+// - still unconfirmed on the node: left in place
+// - missing from the node: deleted only when a lost fork is proven (the node
+//   holds a different, cemented hash at the row's height); each deleted row is
+//   archived first as one JSON line, since the node cannot return it again
+//
+// Without --apply the run classifies and prints its summary but writes
+// nothing. Runs every five minutes from server/crontab under job-wrapper.sh,
+// which reports each run to the runs ledger; this script emits no signals.
+import fs from 'fs/promises'
+import yargs from 'yargs'
+import { hideBin } from 'yargs/helpers'
+
+import config from '#config'
+import {
+  getAccountHistory,
+  getAccountInfo,
+  getBlocksInfo,
+  isMain
+} from '#common'
+import db from '#db'
+
+const JOB_NAME = 'nanodb-recheck-unconfirmed-blocks'
+export const BLOCKS_INFO_BATCH_SIZE = 1000
+export const RUN_DEADLINE_SECONDS = 240
+export const MAXIMUM_DELETIONS_PER_RUN = 100
+export const MAXIMUM_UNCONFIRMED_BLOCK_AGE_SECONDS = 86400
+const RPC_TIMEOUT_MS = 10000
+const RPC_MAX_RETRIES = 2
+const LOST_FORK_ARCHIVE_PATH =
+  '/home/user/nanodb-archive/lost-fork-blocks.jsonl'
+
+export const FAILURE_REASONS = {
+  node_rpc_failed: 'node rpc failed',
+  node_response_invalid: 'node response invalid',
+  run_deadline_exceeded: 'run deadline exceeded',
+  lost_fork_deletion_guard_tripped: 'lost-fork deletion guard tripped',
+  unconfirmed_block_too_old: 'unconfirmed block older than 24 hours'
+}
+
+export class RecheckFailure extends Error {
+  constructor(reason, detail) {
+    super(detail ? `${reason}: ${detail}` : reason)
+    this.reason = reason
+  }
+}
+
+const invalid = (detail) =>
+  new RecheckFailure(FAILURE_REASONS.node_response_invalid, detail)
+
+const is_plain_object = (value) =>
+  value !== null && typeof value === 'object' && !Array.isArray(value)
+
+// The node encodes an empty list or map as "". A top-level error arrives as
+// HTTP 200 with an `error` field, so it must never read as "all missing".
+export const validate_blocks_info_response = ({ response, hashes }) => {
+  if (!is_plain_object(response))
+    throw invalid('blocks_info body not an object')
+  if (response.error !== undefined) {
+    throw invalid(`blocks_info error ${JSON.stringify(response.error)}`)
+  }
+
+  const { blocks: raw_blocks, blocks_not_found: raw_not_found } = response
+  if (!(is_plain_object(raw_blocks) || raw_blocks === '')) {
+    throw invalid('blocks_info blocks is neither an object nor ""')
+  }
+  if (!(
+    Array.isArray(raw_not_found) ||
+    raw_not_found === '' ||
+    raw_not_found === undefined
+  )) {
+    throw invalid('blocks_info blocks_not_found is neither a list nor ""')
+  }
+
+  const blocks = raw_blocks === '' ? {} : raw_blocks
+  const blocks_not_found = new Set(
+    Array.isArray(raw_not_found) ? raw_not_found : []
+  )
+
+  for (const hash of hashes) {
+    const block = blocks[hash]
+    if (block === undefined) {
+      if (!blocks_not_found.has(hash)) {
+        throw invalid(`blocks_info omitted requested hash ${hash}`)
+      }
+      continue
+    }
+    if (block.confirmed !== 'true' && block.confirmed !== 'false') {
+      throw invalid(`blocks_info confirmed field invalid for ${hash}`)
+    }
+  }
+
+  return { blocks, blocks_not_found }
+}
+
+// Splits rows by what a validated blocks_info response says about each.
+export const classify_rows = ({ rows, blocks }) => {
+  const confirmed_rows = []
+  const unconfirmed_rows = []
+  const missing_rows = []
+  for (const row of rows) {
+    const block = blocks[row.hash]
+    if (block === undefined) missing_rows.push(row)
+    else if (block.confirmed === 'true') confirmed_rows.push(row)
+    else unconfirmed_rows.push(row)
+  }
+  return { confirmed_rows, unconfirmed_rows, missing_rows }
+}
+
+// A missing row is a lost fork only when the node has cemented its account
+// past the row's height and holds a different hash at that height. Anything
+// else (unknown account, account behind the row, a resyncing or pruned node)
+// leaves the row unresolved, never deleted.
+export const decide_lost_fork = ({ row, account_info, account_history }) => {
+  if (!account_info || account_info.error !== undefined) {
+    return { lost_fork: false }
+  }
+  const confirmed_height = Number(account_info.confirmed_height)
+  if (!Number.isInteger(confirmed_height) || confirmed_height < row.height) {
+    return { lost_fork: false }
+  }
+  const entry = Array.isArray(account_history?.history)
+    ? account_history.history[0]
+    : undefined
+  if (!entry || Number(entry.height) !== row.height || !entry.hash) {
+    return { lost_fork: false }
+  }
+  if (entry.hash === row.hash) return { lost_fork: false }
+  return { lost_fork: true, node_hash: entry.hash }
+}
+
+const call_node = async (request) => {
+  try {
+    return await request()
+  } catch (error) {
+    throw new RecheckFailure(FAILURE_REASONS.node_rpc_failed, error.message)
+  }
+}
+
+const chunk = (items, size) => {
+  const chunks = []
+  for (let index = 0; index < items.length; index += size) {
+    chunks.push(items.slice(index, index + size))
+  }
+  return chunks
+}
+
+// Classifies every row against the node, then writes. A node failure or an
+// invalid response aborts before any write; a deadline stops classifying and
+// writes what was classified, so a slow node still makes progress.
+//
+// rpc: { blocks_info({ hashes }), account_info({ account }),
+//        account_history({ account, offset }) }
+// store: { mark_confirmed(hashes) -> count,
+//          archive_and_delete_lost_forks(lost_forks) -> count }
+export const recheck_unconfirmed_blocks = async ({
+  rows,
+  rpc,
+  store,
+  apply = false,
+  allow_mass_deletion = false,
+  now_seconds = Math.floor(Date.now() / 1000),
+  deadline_ms = Date.now() + RUN_DEADLINE_SECONDS * 1000,
+  clock_ms = () => Date.now()
+}) => {
+  const confirmed_rows = []
+  const unconfirmed_rows = []
+  const unresolved_rows = []
+  const lost_forks = []
+  const account_info_cache = new Map()
+  let deadline_exceeded = false
+
+  for (const batch of chunk(rows, BLOCKS_INFO_BATCH_SIZE)) {
+    if (clock_ms() > deadline_ms) {
+      deadline_exceeded = true
+      break
+    }
+    const hashes = batch.map((row) => row.hash)
+    const response = await call_node(() => rpc.blocks_info({ hashes }))
+    const { blocks } = validate_blocks_info_response({ response, hashes })
+    const classified = classify_rows({ rows: batch, blocks })
+    confirmed_rows.push(...classified.confirmed_rows)
+    unconfirmed_rows.push(...classified.unconfirmed_rows)
+
+    for (const row of classified.missing_rows) {
+      if (!account_info_cache.has(row.account)) {
+        const account_info = await call_node(() =>
+          rpc.account_info({ account: row.account })
+        )
+        if (!is_plain_object(account_info)) {
+          throw invalid('account_info body not an object')
+        }
+        account_info_cache.set(row.account, account_info)
+      }
+      const account_info = account_info_cache.get(row.account)
+
+      let account_history
+      if (
+        account_info.error === undefined &&
+        Number(account_info.confirmed_height) >= row.height
+      ) {
+        account_history = await call_node(() =>
+          rpc.account_history({ account: row.account, offset: row.height - 1 })
+        )
+        if (!is_plain_object(account_history) || account_history.error) {
+          throw invalid('account_history response invalid')
+        }
+      }
+
+      const decision = decide_lost_fork({ row, account_info, account_history })
+      if (decision.lost_fork) {
+        lost_forks.push({ ...row, node_hash: decision.node_hash })
+      } else {
+        unresolved_rows.push(row)
+      }
+    }
+  }
+
+  const guard_tripped =
+    lost_forks.length > MAXIMUM_DELETIONS_PER_RUN && !allow_mass_deletion
+  const confirmed_hashes = confirmed_rows.map((row) => row.hash)
+
+  let blocks_marked_confirmed_count = confirmed_hashes.length
+  let blocks_deleted_lost_fork_count = 0
+  if (apply) {
+    blocks_marked_confirmed_count = await store.mark_confirmed(confirmed_hashes)
+    if (!guard_tripped && lost_forks.length) {
+      blocks_deleted_lost_fork_count =
+        await store.archive_and_delete_lost_forks(lost_forks)
+    }
+  }
+
+  const remaining_rows = [...unconfirmed_rows, ...unresolved_rows]
+  const oldest_local_timestamp = remaining_rows.length
+    ? Math.min(...remaining_rows.map((row) => row.local_timestamp))
+    : null
+  const oldest_unconfirmed_block_age_seconds =
+    oldest_local_timestamp === null ? 0 : now_seconds - oldest_local_timestamp
+
+  let failure_reason = null
+  if (deadline_exceeded) failure_reason = FAILURE_REASONS.run_deadline_exceeded
+  else if (guard_tripped) {
+    failure_reason = FAILURE_REASONS.lost_fork_deletion_guard_tripped
+  } else if (
+    oldest_unconfirmed_block_age_seconds > MAXIMUM_UNCONFIRMED_BLOCK_AGE_SECONDS
+  ) {
+    failure_reason = FAILURE_REASONS.unconfirmed_block_too_old
+  }
+
+  return {
+    counts: {
+      blocks_checked_count:
+        confirmed_rows.length +
+        unconfirmed_rows.length +
+        unresolved_rows.length +
+        lost_forks.length,
+      blocks_marked_confirmed_count,
+      blocks_proven_lost_fork_count: lost_forks.length,
+      blocks_deleted_lost_fork_count,
+      blocks_unresolved_missing_from_node_count: unresolved_rows.length,
+      blocks_still_unconfirmed_count: unconfirmed_rows.length,
+      oldest_unconfirmed_block_age_seconds,
+      apply
+    },
+    lost_forks,
+    failure_reason
+  }
+}
+
+export const format_summary_line = (counts) =>
+  [
+    JOB_NAME,
+    ...Object.entries(counts).map(([key, value]) => `${key}=${value}`)
+  ].join(' ')
+
+const write_line = (stream, line) =>
+  new Promise((resolve) => stream.write(`${line}\n`, resolve))
+
+const create_store = () => ({
+  mark_confirmed: async (hashes) => {
+    let count = 0
+    for (const hashes_chunk of chunk(hashes, BLOCKS_INFO_BATCH_SIZE)) {
+      count += await db('blocks')
+        .whereIn('hash', hashes_chunk)
+        .where('confirmed', 0)
+        .update({ confirmed: 1 })
+    }
+    return count
+  },
+  archive_and_delete_lost_forks: async (lost_forks) => {
+    const node_hash_by_hash = new Map(
+      lost_forks.map((fork) => [fork.hash, fork.node_hash])
+    )
+    const hashes = [...node_hash_by_hash.keys()]
+    const archived_at = new Date().toISOString()
+    let count = 0
+    for (const hashes_chunk of chunk(hashes, BLOCKS_INFO_BATCH_SIZE)) {
+      const block_rows = await db('blocks')
+        .whereIn('hash', hashes_chunk)
+        .where('confirmed', 0)
+      if (!block_rows.length) continue
+      const lines = block_rows.map((block_row) =>
+        JSON.stringify({
+          archived_at,
+          node_hash_at_height: node_hash_by_hash.get(block_row.hash),
+          block: block_row
+        })
+      )
+      // Archive before delete: a failed append aborts the run with nothing
+      // deleted.
+      await fs.appendFile(LOST_FORK_ARCHIVE_PATH, `${lines.join('\n')}\n`)
+      count += await db('blocks')
+        .whereIn(
+          'hash',
+          block_rows.map((block_row) => block_row.hash)
+        )
+        .where('confirmed', 0)
+        .del()
+    }
+    return count
+  }
+})
+
+const node_rpc = {
+  blocks_info: ({ hashes }) =>
+    getBlocksInfo({
+      hashes,
+      timeout_ms: RPC_TIMEOUT_MS,
+      max_retries: RPC_MAX_RETRIES
+    }),
+  account_info: ({ account }) =>
+    getAccountInfo({
+      account,
+      timeout_ms: RPC_TIMEOUT_MS,
+      max_retries: RPC_MAX_RETRIES
+    }),
+  account_history: ({ account, offset }) =>
+    getAccountHistory({
+      account,
+      count: 1,
+      offset,
+      reverse: true,
+      timeout_ms: RPC_TIMEOUT_MS,
+      max_retries: RPC_MAX_RETRIES
+    })
+}
+
+const main = async () => {
+  const argv = yargs(hideBin(process.argv))
+    .option('apply', { type: 'boolean', default: false })
+    .option('allow-mass-deletion', { type: 'boolean', default: false })
+    .option('rpc-address', { type: 'string' })
+    .strict()
+    .parse()
+
+  if (argv['rpc-address']) config.rpcAddress = argv['rpc-address']
+
+  let exit_code = 0
+  let counts = {
+    blocks_checked_count: 0,
+    blocks_marked_confirmed_count: 0,
+    blocks_proven_lost_fork_count: 0,
+    blocks_deleted_lost_fork_count: 0,
+    blocks_unresolved_missing_from_node_count: 0,
+    blocks_still_unconfirmed_count: 0,
+    oldest_unconfirmed_block_age_seconds: 0,
+    apply: argv.apply
+  }
+  let failure_reason = null
+
+  try {
+    const rows = await db('blocks')
+      .select('hash', 'account', 'height', 'local_timestamp')
+      .where('confirmed', 0)
+      .orderBy('local_timestamp', 'asc')
+
+    const result = await recheck_unconfirmed_blocks({
+      rows,
+      rpc: node_rpc,
+      store: create_store(),
+      apply: argv.apply,
+      allow_mass_deletion: argv['allow-mass-deletion']
+    })
+    counts = result.counts
+    failure_reason = result.failure_reason
+
+    for (const fork of result.lost_forks) {
+      await write_line(
+        process.stdout,
+        `lost_fork hash=${fork.hash} account=${fork.account} height=${fork.height} local_timestamp=${fork.local_timestamp} node_hash_at_height=${fork.node_hash}`
+      )
+    }
+  } catch (error) {
+    failure_reason =
+      error instanceof RecheckFailure
+        ? error.reason
+        : `unexpected error: ${error.message}`
+    await write_line(process.stderr, error.stack || error.message)
+  }
+
+  await write_line(process.stdout, format_summary_line(counts))
+  if (failure_reason) {
+    await write_line(process.stderr, `JOB_FAILURE_REASON: ${failure_reason}`)
+    exit_code = 1
+  }
+
+  await db.destroy()
+  process.exit(exit_code)
+}
+
+if (isMain(import.meta.url)) {
+  main()
+}
