@@ -39,7 +39,8 @@ export const FAILURE_REASONS = {
   node_response_invalid: 'node response invalid',
   run_deadline_exceeded: 'run deadline exceeded',
   lost_fork_deletion_guard_tripped: 'lost-fork deletion guard tripped',
-  unconfirmed_block_too_old: 'unconfirmed block older than 24 hours'
+  unconfirmed_block_too_old: 'unconfirmed block older than 24 hours',
+  write_failed: 'database or archive write failed'
 }
 
 export class RecheckFailure extends Error {
@@ -150,8 +151,11 @@ const chunk = (items, size) => {
 }
 
 // Classifies every row against the node, then writes. A node failure or an
-// invalid response aborts before any write; a deadline stops classifying and
-// writes what was classified, so a slow node still makes progress.
+// invalid blocks_info response aborts before any write; a deadline stops
+// classifying and writes what was classified, so a slow node still makes
+// progress. A row whose fork proof cannot be read (no height, a node error on
+// its account) is unresolved rather than fatal, so one row never stalls the
+// sweep.
 //
 // rpc: { blocks_info({ hashes }), account_info({ account }),
 //        account_history({ account, offset }) }
@@ -193,6 +197,10 @@ export const recheck_unconfirmed_blocks = async ({
         deadline_exceeded = true
         break
       }
+      if (!Number.isInteger(row.height) || row.height < 1) {
+        unresolved_rows.push(row)
+        continue
+      }
       if (!account_info_cache.has(row.account)) {
         const account_info = await call_node(() =>
           rpc.account_info({ account: row.account })
@@ -212,8 +220,8 @@ export const recheck_unconfirmed_blocks = async ({
         account_history = await call_node(() =>
           rpc.account_history({ account: row.account, offset: row.height - 1 })
         )
-        if (!is_plain_object(account_history) || account_history.error) {
-          throw invalid('account_history response invalid')
+        if (!is_plain_object(account_history)) {
+          throw invalid('account_history body not an object')
         }
       }
 
@@ -231,13 +239,28 @@ export const recheck_unconfirmed_blocks = async ({
     lost_forks.length > MAXIMUM_DELETIONS_PER_RUN && !allow_mass_deletion
   const confirmed_hashes = confirmed_rows.map((row) => row.hash)
 
-  let blocks_marked_confirmed_count = confirmed_hashes.length
+  let blocks_marked_confirmed_count = apply ? 0 : confirmed_hashes.length
   let blocks_deleted_lost_fork_count = 0
+  let write_error = null
   if (apply) {
-    blocks_marked_confirmed_count = await store.mark_confirmed(confirmed_hashes)
-    if (!guard_tripped && lost_forks.length) {
-      blocks_deleted_lost_fork_count =
-        await store.archive_and_delete_lost_forks(lost_forks)
+    // Counts accumulate per chunk, so a write that fails partway still
+    // reports what it changed.
+    try {
+      for (const hashes_chunk of chunk(
+        confirmed_hashes,
+        BLOCKS_INFO_BATCH_SIZE
+      )) {
+        blocks_marked_confirmed_count +=
+          await store.mark_confirmed(hashes_chunk)
+      }
+      if (!guard_tripped) {
+        for (const forks_chunk of chunk(lost_forks, BLOCKS_INFO_BATCH_SIZE)) {
+          blocks_deleted_lost_fork_count +=
+            await store.archive_and_delete_lost_forks(forks_chunk)
+        }
+      }
+    } catch (error) {
+      write_error = error
     }
   }
 
@@ -257,7 +280,10 @@ export const recheck_unconfirmed_blocks = async ({
     oldest_local_timestamp === null ? 0 : now_seconds - oldest_local_timestamp
 
   let failure_reason = null
-  if (deadline_exceeded) failure_reason = FAILURE_REASONS.run_deadline_exceeded
+  if (write_error) {
+    failure_reason = `${FAILURE_REASONS.write_failed}: ${write_error.message}`
+  } else if (deadline_exceeded)
+    failure_reason = FAILURE_REASONS.run_deadline_exceeded
   else if (guard_tripped) {
     failure_reason = FAILURE_REASONS.lost_fork_deletion_guard_tripped
   } else if (
@@ -282,6 +308,7 @@ export const recheck_unconfirmed_blocks = async ({
       apply
     },
     lost_forks,
+    unresolved_rows,
     failure_reason
   }
 }
@@ -295,48 +322,39 @@ export const format_summary_line = (counts) =>
 const write_line = (stream, line) =>
   new Promise((resolve) => stream.write(`${line}\n`, resolve))
 
-const create_store = () => ({
-  mark_confirmed: async (hashes) => {
-    let count = 0
-    for (const hashes_chunk of chunk(hashes, BLOCKS_INFO_BATCH_SIZE)) {
-      count += await db('blocks')
-        .whereIn('hash', hashes_chunk)
-        .where('confirmed', 0)
-        .update({ confirmed: 1 })
-    }
-    return count
-  },
+// The database store. Each call takes one chunk of at most
+// BLOCKS_INFO_BATCH_SIZE items; recheck_unconfirmed_blocks does the chunking.
+export const create_store = ({ knex, archive_path }) => ({
+  mark_confirmed: (hashes) =>
+    knex('blocks')
+      .whereIn('hash', hashes)
+      .where('confirmed', 0)
+      .update({ confirmed: 1 }),
   archive_and_delete_lost_forks: async (lost_forks) => {
     const node_hash_by_hash = new Map(
       lost_forks.map((fork) => [fork.hash, fork.node_hash])
     )
-    const hashes = [...node_hash_by_hash.keys()]
+    const block_rows = await knex('blocks')
+      .whereIn('hash', [...node_hash_by_hash.keys()])
+      .where('confirmed', 0)
+    if (!block_rows.length) return 0
     const archived_at = new Date().toISOString()
-    let count = 0
-    for (const hashes_chunk of chunk(hashes, BLOCKS_INFO_BATCH_SIZE)) {
-      const block_rows = await db('blocks')
-        .whereIn('hash', hashes_chunk)
-        .where('confirmed', 0)
-      if (!block_rows.length) continue
-      const lines = block_rows.map((block_row) =>
-        JSON.stringify({
-          archived_at,
-          node_hash_at_height: node_hash_by_hash.get(block_row.hash),
-          block: block_row
-        })
+    const lines = block_rows.map((block_row) =>
+      JSON.stringify({
+        archived_at,
+        node_hash_at_height: node_hash_by_hash.get(block_row.hash),
+        block: block_row
+      })
+    )
+    // Archive before delete: a failed append throws with nothing deleted.
+    await fs.appendFile(archive_path, `${lines.join('\n')}\n`)
+    return knex('blocks')
+      .whereIn(
+        'hash',
+        block_rows.map((block_row) => block_row.hash)
       )
-      // Archive before delete: a failed append aborts the run with nothing
-      // deleted.
-      await fs.appendFile(LOST_FORK_ARCHIVE_PATH, `${lines.join('\n')}\n`)
-      count += await db('blocks')
-        .whereIn(
-          'hash',
-          block_rows.map((block_row) => block_row.hash)
-        )
-        .where('confirmed', 0)
-        .del()
-    }
-    return count
+      .where('confirmed', 0)
+      .del()
   }
 })
 
@@ -397,7 +415,7 @@ const main = async () => {
     const result = await recheck_unconfirmed_blocks({
       rows,
       rpc: node_rpc,
-      store: create_store(),
+      store: create_store({ knex: db, archive_path: LOST_FORK_ARCHIVE_PATH }),
       apply: argv.apply,
       allow_mass_deletion: argv['allow-mass-deletion']
     })
@@ -408,6 +426,12 @@ const main = async () => {
       await write_line(
         process.stdout,
         `lost_fork hash=${fork.hash} account=${fork.account} height=${fork.height} local_timestamp=${fork.local_timestamp} node_hash_at_height=${fork.node_hash}`
+      )
+    }
+    for (const row of result.unresolved_rows) {
+      await write_line(
+        process.stdout,
+        `unresolved_missing_from_node hash=${row.hash} account=${row.account} height=${row.height} local_timestamp=${row.local_timestamp}`
       )
     }
   } catch (error) {

@@ -358,4 +358,50 @@ describe('recheck-unconfirmed-blocks', () => {
       FAILURE_REASONS.run_deadline_exceeded
     )
   })
+
+  it('leaves a row unresolved when the node errors on its account history', async () => {
+    const row = make_row({ label: 'q1', height: 4 })
+    const rpc = make_rpc({
+      states: { [row.hash]: 'missing' },
+      accounts: { [ACCOUNT_A]: { confirmed_height: 9, hash_by_height: {} } }
+    })
+    rpc.account_history = async () => ({ error: 'Internal server error' })
+    const store = make_store()
+    const result = await run({ rows: [row], rpc, store })
+    expect(store.deleted).to.deep.equal([])
+    expect(result.unresolved_rows).to.deep.equal([row])
+    expect(result.failure_reason).to.equal(null)
+  })
+
+  it('leaves a row with no height unresolved without asking the node', async () => {
+    const row = { ...make_row({ label: 'n1' }), height: null }
+    const rpc = make_rpc({ states: { [row.hash]: 'missing' } })
+    const result = await run({ rows: [row], rpc, store: make_store() })
+    expect(rpc.calls.account_info).to.equal(0)
+    expect(result.counts.blocks_unresolved_missing_from_node_count).to.equal(1)
+  })
+
+  it('reports what it wrote when a later write fails', async () => {
+    const confirmed = make_row({ label: 'w2' })
+    const fork = make_row({ label: 'w3', height: 7 })
+    const store = make_store()
+    store.archive_and_delete_lost_forks = async () => {
+      throw new Error('EACCES: archive')
+    }
+    const rpc = make_rpc({
+      states: { [confirmed.hash]: 'confirmed', [fork.hash]: 'missing' },
+      accounts: {
+        [ACCOUNT_A]: {
+          confirmed_height: 10,
+          hash_by_height: { 7: hash_of('v1') }
+        }
+      }
+    })
+    const result = await run({ rows: [confirmed, fork], rpc, store })
+    expect(result.counts.blocks_marked_confirmed_count).to.equal(1)
+    expect(result.counts.blocks_deleted_lost_fork_count).to.equal(0)
+    expect(result.failure_reason).to.equal(
+      `${FAILURE_REASONS.write_failed}: EACCES: archive`
+    )
+  })
 })
