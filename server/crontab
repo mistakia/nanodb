@@ -26,6 +26,7 @@ JOB_PROJECT=nanodb
 
 # Recheck unconfirmed blocks against the node (every five minutes from :02).
 # The offset keeps clear of minute 15 (nano-community ledger walk) and minute
-# 45 (hourly catch-up). job-wrapper.sh's per-job lock skips an overlapping
-# fire, and the script's 240-second run deadline keeps a run inside its slot.
+# 45 (hourly catch-up). The script stops starting node calls after 240
+# seconds, so a run ends within about six minutes even on a slow node; an
+# overlapping fire is skipped by job-wrapper.sh's per-job lock.
 2-59/5 * * * * TZ=UTC NODE_ENV=production JOB_SCHEDULE="2-59/5 * * * *" JOB_SCHEDULE_TYPE=expr job-wrapper.sh nanodb-recheck-unconfirmed-blocks /home/user/.local/share/fleet-node/bin/node /home/user/projects/nanodb/scripts/recheck-unconfirmed-blocks.mjs --apply >> /var/log/nanodb/recheck-unconfirmed-blocks.log 2>&1
