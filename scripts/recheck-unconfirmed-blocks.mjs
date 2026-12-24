@@ -112,8 +112,9 @@ export const classify_rows = ({ rows, blocks }) => {
 // A missing row is a lost fork only when the node has cemented its account
 // at or past the row's height and one of these holds:
 // (a) height 1: the account's open_block is a different hash;
-// (b) the node holds the row's previous at exactly height - 1, and that
-//     block's successor is a non-zero hash other than the row's;
+// (b) the node holds the row's previous as a confirmed block of the row's
+//     account at exactly height - 1, and that block's successor is a
+//     non-zero hash other than the row's;
 // (c) the row's previous is a lost fork proven earlier in the same run, since a
 //     block on a never-ledger parent can never enter the ledger.
 // Anything else (unknown account, account behind the row, a previous the node
@@ -143,6 +144,8 @@ export const decide_lost_fork = ({
   if (previous_block !== undefined) {
     const successor = previous_block.successor
     if (
+      previous_block.block_account === row.account &&
+      previous_block.confirmed === 'true' &&
       Number(previous_block.height) === row.height - 1 &&
       typeof successor === 'string' &&
       successor &&
@@ -218,29 +221,14 @@ export const recheck_unconfirmed_blocks = async ({
     missing_rows.push(...classified.missing_rows)
   }
 
-  // Fork proofs: one batched blocks_info over the missing rows' previous
-  // hashes, then account_info per account, rows per account in ascending
-  // height so a parent is decided before its descendants. A row left
-  // unchecked by the deadline is left for the next run.
+  // Fork proofs: account_info per account first, then one batched
+  // blocks_info over the missing rows' previous hashes. That order matters:
+  // once the account is cemented past a height, the successor in that slot
+  // can no longer change, so a successor read after the cemented height is
+  // safe to pair with it. Rows are decided per account in ascending height so
+  // a parent is decided before its descendants. Rows left unchecked by the
+  // deadline are left for the next run.
   if (!deadline_exceeded && missing_rows.length) {
-    const previous_hashes = [
-      ...new Set(
-        missing_rows
-          .filter((row) => row.height > 1 && row.previous)
-          .map((row) => row.previous)
-      )
-    ]
-    const previous_blocks = {}
-    for (const hashes of chunk(previous_hashes, BLOCKS_INFO_BATCH_SIZE)) {
-      if (clock_ms() > deadline_ms) {
-        deadline_exceeded = true
-        break
-      }
-      const response = await call_node(() => rpc.blocks_info({ hashes }))
-      const { blocks } = validate_blocks_info_response({ response, hashes })
-      Object.assign(previous_blocks, blocks)
-    }
-
     const rows_by_account = new Map()
     for (const row of missing_rows) {
       if (!Number.isInteger(row.height) || row.height < 1) {
@@ -252,9 +240,8 @@ export const recheck_unconfirmed_blocks = async ({
       rows_by_account.get(row.account).push(row)
     }
 
-    const proven_lost_fork_hashes = new Set()
-    for (const [account, account_rows] of rows_by_account) {
-      if (deadline_exceeded) break
+    const account_info_by_account = new Map()
+    for (const account of rows_by_account.keys()) {
       if (clock_ms() > deadline_ms) {
         deadline_exceeded = true
         break
@@ -263,6 +250,33 @@ export const recheck_unconfirmed_blocks = async ({
       if (!is_plain_object(account_info)) {
         throw invalid('account_info body not an object')
       }
+      account_info_by_account.set(account, account_info)
+    }
+
+    const previous_hashes = [
+      ...new Set(
+        [...rows_by_account.values()]
+          .flat()
+          .filter((row) => row.height > 1 && row.previous)
+          .map((row) => row.previous)
+      )
+    ]
+    const previous_blocks = {}
+    for (const hashes of chunk(previous_hashes, BLOCKS_INFO_BATCH_SIZE)) {
+      if (deadline_exceeded) break
+      if (clock_ms() > deadline_ms) {
+        deadline_exceeded = true
+        break
+      }
+      const response = await call_node(() => rpc.blocks_info({ hashes }))
+      const { blocks } = validate_blocks_info_response({ response, hashes })
+      Object.assign(previous_blocks, blocks)
+    }
+
+    const proven_lost_fork_hashes = new Set()
+    for (const [account, account_rows] of rows_by_account) {
+      if (deadline_exceeded) break
+      const account_info = account_info_by_account.get(account)
       account_rows.sort((left, right) => left.height - right.height)
       for (const row of account_rows) {
         const decision = decide_lost_fork({
