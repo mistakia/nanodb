@@ -28,6 +28,25 @@ export const MAXIMUM_UNCONFIRMED_BLOCK_AGE_SECONDS = 86400
 const RPC_TIMEOUT_MS = 10000
 const RPC_MAX_RETRIES = 2
 const ZERO_HASH = '0'.repeat(64)
+// Blocks the whole network has left uncemented (checked 2026-12-24 against
+// this node, rpc.nano.to and node.somenano.com), held out of the age oracle so
+// one known stall does not fail every run. Clearing them is
+// user:task/nano-cryptocurrency/cement-stuck-blocks-on-nano-16znoj.md; remove
+// each hash here once it cements. A hash here still counts toward the age
+// oracle if the node stops reporting it as unconfirmed.
+export const KNOWN_NETWORK_STALL_HASHES = new Set([
+  // nano_16znojcn1o8shxhrp6tr7nc389txtea4qkituxxn8jwtc4kou16pt7ctwrxh
+  // heights 191670-191678
+  '4EA331FA72C33A7A05AE53867B33E33254EA074556CA3205D2A422BD0A9F261A',
+  'B80EE36D961148A71C4B8EAC36B1D21546F962D36755C54843EA7E6E89F9B02B',
+  '28B7E8500CDE88F9AEE150B63631D5CC7DE42BB1749E69BB420488BCCDF6ADA8',
+  '09068FBBED572CB535E3FA96DF475345E75AC1CD0C28B3030B27FD88428CD5D9',
+  '6C7ACA3642401F237A4B6EAC6340B76BFF8CE1312E0ED95341136AF3FDDFC44F',
+  '58599632275F1A1E022AA8069425819CFCA08FF42253C3013BA546D00F57F564',
+  'D2B5E864510D831E42C7978BAD8B2CD9BAE2E0291501A8D36FA0DC46B93F3D5E',
+  '6B915EB7053B20AAE67A956F9720A04321550894C710D139E7DCD9AB4CAAA070',
+  '574B648B1B19373CE268EEF574E84052F9B39B3116D0CA4CACD7538FAC137560'
+])
 const LOST_FORK_ARCHIVE_PATH =
   '/home/user/nanodb-archive/lost-fork-blocks.jsonl'
 
@@ -199,6 +218,7 @@ export const recheck_unconfirmed_blocks = async ({
   store,
   apply = false,
   allow_mass_deletion = false,
+  known_network_stall_hashes = KNOWN_NETWORK_STALL_HASHES,
   now_seconds = Math.floor(Date.now() / 1000),
   deadline_ms = Date.now() + RUN_DEADLINE_SECONDS * 1000,
   clock_ms = () => Date.now()
@@ -329,7 +349,17 @@ export const recheck_unconfirmed_blocks = async ({
     }
   }
 
-  const remaining_rows = [...unconfirmed_rows, ...unresolved_rows]
+  // A known network stall is exempt only while the node still reports it
+  // unconfirmed; missing or unresolved, it is judged like any other row.
+  const known_network_stall_rows = unconfirmed_rows.filter((row) =>
+    known_network_stall_hashes.has(row.hash)
+  )
+  const remaining_rows = [
+    ...unconfirmed_rows.filter(
+      (row) => !known_network_stall_hashes.has(row.hash)
+    ),
+    ...unresolved_rows
+  ]
   // A loop, not Math.min(...rows): spreading a large backlog overflows the
   // call stack.
   let oldest_local_timestamp = null
@@ -369,6 +399,7 @@ export const recheck_unconfirmed_blocks = async ({
       blocks_deleted_lost_fork_count,
       blocks_unresolved_missing_from_node_count: unresolved_rows.length,
       blocks_still_unconfirmed_count: unconfirmed_rows.length,
+      blocks_known_network_stall_count: known_network_stall_rows.length,
       oldest_unconfirmed_block_age_seconds,
       apply
     },
@@ -456,6 +487,7 @@ const main = async () => {
     blocks_deleted_lost_fork_count: 0,
     blocks_unresolved_missing_from_node_count: 0,
     blocks_still_unconfirmed_count: 0,
+    blocks_known_network_stall_count: 0,
     oldest_unconfirmed_block_age_seconds: 0,
     apply: argv.apply
   }

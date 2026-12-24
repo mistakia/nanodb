@@ -579,6 +579,56 @@ describe('recheck-unconfirmed-blocks', () => {
     )
   })
 
+  it('holds a known network stall out of the age oracle while the node reports it unconfirmed', async () => {
+    const stalled = make_row({ label: 'k5', age: 86401 * 30 })
+    const fresh = make_row({ label: 'k6', age: 120 })
+    const result = await run({
+      rows: [stalled, fresh],
+      rpc: make_rpc({
+        states: { [stalled.hash]: 'unconfirmed', [fresh.hash]: 'unconfirmed' }
+      }),
+      store: make_store(),
+      known_network_stall_hashes: new Set([stalled.hash])
+    })
+    expect(result.counts).to.include({
+      blocks_still_unconfirmed_count: 2,
+      blocks_known_network_stall_count: 1,
+      oldest_unconfirmed_block_age_seconds: 120
+    })
+    expect(result.failure_reason).to.equal(null)
+  })
+
+  it('still fails the age oracle for an old block outside the known stall', async () => {
+    const stalled = make_row({ label: 'k7', age: 86401 * 30 })
+    const other = make_row({ label: 'k8', age: 86401 })
+    const result = await run({
+      rows: [stalled, other],
+      rpc: make_rpc({
+        states: { [stalled.hash]: 'unconfirmed', [other.hash]: 'unconfirmed' }
+      }),
+      store: make_store(),
+      known_network_stall_hashes: new Set([stalled.hash])
+    })
+    expect(result.failure_reason).to.equal(
+      FAILURE_REASONS.unconfirmed_block_too_old
+    )
+  })
+
+  it('judges a known stall hash like any row once the node no longer holds it', async () => {
+    const stalled = make_row({ label: 'k9', age: 86401 })
+    const result = await run({
+      rows: [stalled],
+      rpc: make_rpc({ states: { [stalled.hash]: 'missing' } }),
+      store: make_store(),
+      known_network_stall_hashes: new Set([stalled.hash])
+    })
+    expect(result.counts.blocks_known_network_stall_count).to.equal(0)
+    expect(result.counts.blocks_unresolved_missing_from_node_count).to.equal(1)
+    expect(result.failure_reason).to.equal(
+      FAILURE_REASONS.unconfirmed_block_too_old
+    )
+  })
+
   it('stops at the deadline and writes what it classified', async () => {
     const row = make_row({ label: 'h1' })
     const store = make_store()
