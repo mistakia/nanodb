@@ -384,6 +384,16 @@ describe('recheck-unconfirmed-blocks', () => {
     expect(store.deleted).to.have.length(3)
   })
 
+  it('leaves a height-1 row unresolved when it has a non-zero previous', () => {
+    const row = make_row({ label: 'o6', height: 1 })
+    expect(
+      decide_lost_fork({
+        row,
+        account_info: { confirmed_height: '3', open_block: hash_of('w0') }
+      }).lost_fork
+    ).to.equal(false)
+  })
+
   it('leaves a height-1 row unresolved when the account is not cemented', () => {
     const row = make_row({ label: 'o5', height: 1, previous: ZERO_HASH })
     expect(

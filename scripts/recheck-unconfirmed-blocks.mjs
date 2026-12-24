@@ -111,7 +111,7 @@ export const classify_rows = ({ rows, blocks }) => {
 
 // A missing row is a lost fork only when the node has cemented its account
 // at or past the row's height and one of these holds:
-// (a) height 1: the account's open_block is a different hash;
+// (a) height 1 with no previous: the account's open_block is a different hash;
 // (b) the node holds the row's previous as a confirmed block of the row's
 //     account at exactly height - 1, and that block's successor is a
 //     non-zero hash other than the row's;
@@ -135,6 +135,9 @@ export const decide_lost_fork = ({
   }
 
   if (row.height === 1) {
+    // An open block has no previous: the zero hash for a state block, null for
+    // a legacy open. Anything else means the stored height is wrong.
+    if (row.previous && row.previous !== ZERO_HASH) return refused
     const open_block = account_info.open_block
     if (typeof open_block !== 'string' || !open_block) return refused
     if (open_block === row.hash) return refused
