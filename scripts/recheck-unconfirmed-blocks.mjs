@@ -5,8 +5,9 @@
 // - confirmed on the node: marked confirmed = 1
 // - still unconfirmed on the node: left in place
 // - missing from the node: deleted only when a lost fork is proven (the node
-//   holds a different, cemented hash at the row's height); each deleted row is
-//   archived first as one JSON line, since the node cannot return it again
+//   has cemented a different block in the row's place, or the row builds on a
+//   lost fork); each deleted row is archived first as one JSON line, since the
+//   node cannot return it again
 //
 // Without --apply the run classifies and prints its summary but writes
 // nothing. Runs every five minutes from server/crontab under job-wrapper.sh,
@@ -16,12 +17,7 @@ import yargs from 'yargs'
 import { hideBin } from 'yargs/helpers'
 
 import config from '#config'
-import {
-  getAccountHistory,
-  getAccountInfo,
-  getBlocksInfo,
-  isMain
-} from '#common'
+import { getAccountInfo, getBlocksInfo, isMain } from '#common'
 import db from '#db'
 
 const JOB_NAME = 'nanodb-recheck-unconfirmed-blocks'
@@ -31,6 +27,7 @@ export const MAXIMUM_DELETIONS_PER_RUN = 100
 export const MAXIMUM_UNCONFIRMED_BLOCK_AGE_SECONDS = 86400
 const RPC_TIMEOUT_MS = 10000
 const RPC_MAX_RETRIES = 2
+const ZERO_HASH = '0'.repeat(64)
 const LOST_FORK_ARCHIVE_PATH =
   '/home/user/nanodb-archive/lost-fork-blocks.jsonl'
 
@@ -113,25 +110,54 @@ export const classify_rows = ({ rows, blocks }) => {
 }
 
 // A missing row is a lost fork only when the node has cemented its account
-// past the row's height and holds a different hash at that height. Anything
-// else (unknown account, account behind the row, a resyncing or pruned node)
-// leaves the row unresolved, never deleted.
-export const decide_lost_fork = ({ row, account_info, account_history }) => {
-  if (!account_info || account_info.error !== undefined) {
-    return { lost_fork: false }
-  }
+// at or past the row's height and one of these holds:
+// (a) height 1: the account's open_block is a different hash;
+// (b) the node holds the row's previous at exactly height - 1, and that
+//     block's successor is a non-zero hash other than the row's;
+// (c) the row's previous is a lost fork proven earlier in the same run, since a
+//     block on a never-ledger parent can never enter the ledger.
+// Anything else (unknown account, account behind the row, a previous the node
+// lacks, a resyncing or pruned node) leaves the row unresolved, never deleted.
+// node_hash is the block the node holds in the row's place, null under (c).
+export const decide_lost_fork = ({
+  row,
+  account_info,
+  previous_block,
+  proven_lost_fork_hashes = new Set()
+}) => {
+  const refused = { lost_fork: false }
+  if (!account_info || account_info.error !== undefined) return refused
+  if (!Number.isInteger(row.height) || row.height < 1) return refused
   const confirmed_height = Number(account_info.confirmed_height)
   if (!Number.isInteger(confirmed_height) || confirmed_height < row.height) {
-    return { lost_fork: false }
+    return refused
   }
-  const entry = Array.isArray(account_history?.history)
-    ? account_history.history[0]
-    : undefined
-  if (!entry || Number(entry.height) !== row.height || !entry.hash) {
-    return { lost_fork: false }
+
+  if (row.height === 1) {
+    const open_block = account_info.open_block
+    if (typeof open_block !== 'string' || !open_block) return refused
+    if (open_block === row.hash) return refused
+    return { lost_fork: true, node_hash: open_block }
   }
-  if (entry.hash === row.hash) return { lost_fork: false }
-  return { lost_fork: true, node_hash: entry.hash }
+
+  if (previous_block !== undefined) {
+    const successor = previous_block.successor
+    if (
+      Number(previous_block.height) === row.height - 1 &&
+      typeof successor === 'string' &&
+      successor &&
+      successor !== ZERO_HASH &&
+      successor !== row.hash
+    ) {
+      return { lost_fork: true, node_hash: successor }
+    }
+    return refused
+  }
+
+  if (row.previous && proven_lost_fork_hashes.has(row.previous)) {
+    return { lost_fork: true, node_hash: null }
+  }
+  return refused
 }
 
 const call_node = async (request) => {
@@ -154,11 +180,11 @@ const chunk = (items, size) => {
 // invalid blocks_info response aborts before any write; a deadline stops
 // classifying and writes what was classified, so a slow node still makes
 // progress. A row whose fork proof cannot be read (no height, a node error on
-// its account) is unresolved rather than fatal, so one row never stalls the
-// sweep.
+// its account, a previous the node lacks) is unresolved rather than fatal, so
+// one row never stalls the sweep.
 //
-// rpc: { blocks_info({ hashes }), account_info({ account }),
-//        account_history({ account, offset }) }
+// rows: { hash, account, height, previous, local_timestamp }
+// rpc: { blocks_info({ hashes }), account_info({ account }) }
 // store: { mark_confirmed(hashes) -> count,
 //          archive_and_delete_lost_forks(lost_forks) -> count }
 export const recheck_unconfirmed_blocks = async ({
@@ -175,7 +201,7 @@ export const recheck_unconfirmed_blocks = async ({
   const unconfirmed_rows = []
   const unresolved_rows = []
   const lost_forks = []
-  const account_info_cache = new Map()
+  const missing_rows = []
   let deadline_exceeded = false
 
   for (const batch of chunk(rows, BLOCKS_INFO_BATCH_SIZE)) {
@@ -189,50 +215,72 @@ export const recheck_unconfirmed_blocks = async ({
     const classified = classify_rows({ rows: batch, blocks })
     confirmed_rows.push(...classified.confirmed_rows)
     unconfirmed_rows.push(...classified.unconfirmed_rows)
+    missing_rows.push(...classified.missing_rows)
+  }
 
-    for (const row of classified.missing_rows) {
-      // Fork proofs cost up to two calls a row, so the deadline is checked
-      // here too; an unchecked missing row is left for the next run.
+  // Fork proofs: one batched blocks_info over the missing rows' previous
+  // hashes, then account_info per account, rows per account in ascending
+  // height so a parent is decided before its descendants. A row left
+  // unchecked by the deadline is left for the next run.
+  if (!deadline_exceeded && missing_rows.length) {
+    const previous_hashes = [
+      ...new Set(
+        missing_rows
+          .filter((row) => row.height > 1 && row.previous)
+          .map((row) => row.previous)
+      )
+    ]
+    const previous_blocks = {}
+    for (const hashes of chunk(previous_hashes, BLOCKS_INFO_BATCH_SIZE)) {
       if (clock_ms() > deadline_ms) {
         deadline_exceeded = true
         break
       }
+      const response = await call_node(() => rpc.blocks_info({ hashes }))
+      const { blocks } = validate_blocks_info_response({ response, hashes })
+      Object.assign(previous_blocks, blocks)
+    }
+
+    const rows_by_account = new Map()
+    for (const row of missing_rows) {
       if (!Number.isInteger(row.height) || row.height < 1) {
         unresolved_rows.push(row)
         continue
       }
-      if (!account_info_cache.has(row.account)) {
-        const account_info = await call_node(() =>
-          rpc.account_info({ account: row.account })
-        )
-        if (!is_plain_object(account_info)) {
-          throw invalid('account_info body not an object')
-        }
-        account_info_cache.set(row.account, account_info)
-      }
-      const account_info = account_info_cache.get(row.account)
+      if (!rows_by_account.has(row.account))
+        rows_by_account.set(row.account, [])
+      rows_by_account.get(row.account).push(row)
+    }
 
-      let account_history
-      if (
-        account_info.error === undefined &&
-        Number(account_info.confirmed_height) >= row.height
-      ) {
-        account_history = await call_node(() =>
-          rpc.account_history({ account: row.account, offset: row.height - 1 })
-        )
-        if (!is_plain_object(account_history)) {
-          throw invalid('account_history body not an object')
-        }
+    const proven_lost_fork_hashes = new Set()
+    for (const [account, account_rows] of rows_by_account) {
+      if (deadline_exceeded) break
+      if (clock_ms() > deadline_ms) {
+        deadline_exceeded = true
+        break
       }
-
-      const decision = decide_lost_fork({ row, account_info, account_history })
-      if (decision.lost_fork) {
-        lost_forks.push({ ...row, node_hash: decision.node_hash })
-      } else {
-        unresolved_rows.push(row)
+      const account_info = await call_node(() => rpc.account_info({ account }))
+      if (!is_plain_object(account_info)) {
+        throw invalid('account_info body not an object')
+      }
+      account_rows.sort((left, right) => left.height - right.height)
+      for (const row of account_rows) {
+        const decision = decide_lost_fork({
+          row,
+          account_info,
+          previous_block: row.previous
+            ? previous_blocks[row.previous]
+            : undefined,
+          proven_lost_fork_hashes
+        })
+        if (decision.lost_fork) {
+          proven_lost_fork_hashes.add(row.hash)
+          lost_forks.push({ ...row, node_hash: decision.node_hash })
+        } else {
+          unresolved_rows.push(row)
+        }
       }
     }
-    if (deadline_exceeded) break
   }
 
   const guard_tripped =
@@ -370,16 +418,6 @@ const node_rpc = {
       account,
       timeout_ms: RPC_TIMEOUT_MS,
       max_retries: RPC_MAX_RETRIES
-    }),
-  account_history: ({ account, offset }) =>
-    getAccountHistory({
-      account,
-      count: 1,
-      offset,
-      reverse: true,
-      raw: true,
-      timeout_ms: RPC_TIMEOUT_MS,
-      max_retries: RPC_MAX_RETRIES
     })
 }
 
@@ -408,7 +446,7 @@ const main = async () => {
 
   try {
     const rows = await db('blocks')
-      .select('hash', 'account', 'height', 'local_timestamp')
+      .select('hash', 'account', 'height', 'previous', 'local_timestamp')
       .where('confirmed', 0)
       .orderBy('local_timestamp', 'asc')
 

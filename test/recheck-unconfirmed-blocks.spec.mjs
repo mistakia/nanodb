@@ -17,17 +17,34 @@ const ACCOUNT_A = `nano_1${'a'.repeat(59)}`
 const ACCOUNT_B = `nano_1${'b'.repeat(59)}`
 const hash_of = (label) => label.padEnd(64, '0')
 
-const make_row = ({ label, account = ACCOUNT_A, height = 5, age = 60 }) => ({
+const ZERO_HASH = '0'.repeat(64)
+const PARENT_HASH = hash_of('p0')
+
+const make_row = ({
+  label,
+  account = ACCOUNT_A,
+  height = 5,
+  previous = PARENT_HASH,
+  age = 60
+}) => ({
   hash: hash_of(label),
   account,
   height,
+  previous,
   local_timestamp: NOW_SECONDS - age
 })
 
-// Builds a fake node from per-hash states: 'confirmed', 'unconfirmed' or
-// 'missing'. accounts maps account -> { confirmed_height, hash_by_height }.
-const make_rpc = ({ states, accounts = {}, blocks_info_override }) => {
-  const calls = { blocks_info: 0, account_info: 0, account_history: 0 }
+// Builds a fake node. states maps a row hash to 'confirmed', 'unconfirmed'
+// or 'missing'. ledger maps a hash the node holds to { height, successor },
+// returned confirmed; any hash in neither is not found. accounts maps
+// account -> { confirmed_height, open_block }.
+const make_rpc = ({
+  states,
+  ledger = {},
+  accounts = {},
+  blocks_info_override
+}) => {
+  const calls = { blocks_info: 0, account_info: 0 }
   return {
     calls,
     blocks_info: async ({ hashes }) => {
@@ -36,8 +53,17 @@ const make_rpc = ({ states, accounts = {}, blocks_info_override }) => {
       const blocks = {}
       const blocks_not_found = []
       for (const hash of hashes) {
-        if (states[hash] === 'missing') blocks_not_found.push(hash)
-        else blocks[hash] = { confirmed: String(states[hash] === 'confirmed') }
+        if (ledger[hash]) {
+          blocks[hash] = {
+            confirmed: 'true',
+            height: String(ledger[hash].height),
+            successor: ledger[hash].successor
+          }
+        } else if (!states[hash] || states[hash] === 'missing') {
+          blocks_not_found.push(hash)
+        } else {
+          blocks[hash] = { confirmed: String(states[hash] === 'confirmed') }
+        }
       }
       return {
         blocks: Object.keys(blocks).length ? blocks : '',
@@ -48,17 +74,18 @@ const make_rpc = ({ states, accounts = {}, blocks_info_override }) => {
       calls.account_info += 1
       const node_account = accounts[account]
       if (!node_account) return { error: 'Account not found' }
-      return { confirmed_height: String(node_account.confirmed_height) }
-    },
-    account_history: async ({ account, offset }) => {
-      calls.account_history += 1
-      const height = offset + 1
-      const hash = accounts[account].hash_by_height[height]
-      if (!hash) return { account, history: '' }
-      return { account, history: [{ height: String(height), hash }] }
+      return {
+        confirmed_height: String(node_account.confirmed_height),
+        open_block: node_account.open_block
+      }
     }
   }
 }
+
+// A node that holds PARENT_HASH at parent_height with the given successor.
+const parent_ledger = ({ parent_height, successor }) => ({
+  [PARENT_HASH]: { height: parent_height, successor }
+})
 
 const make_store = () => {
   const store = {
@@ -181,17 +208,39 @@ describe('recheck-unconfirmed-blocks', () => {
       .with.property('reason', FAILURE_REASONS.node_response_invalid)
   })
 
-  it('deletes a missing row whose height holds a different cemented hash', async () => {
-    const fork = make_row({ label: 'f1', height: 7 })
+  it('proves a height-1 row a lost fork when the open block differs', async () => {
+    const fork = make_row({ label: 'o3', height: 1, previous: ZERO_HASH })
     const store = make_store()
     const rpc = make_rpc({
       states: { [fork.hash]: 'missing' },
       accounts: {
-        [ACCOUNT_A]: {
-          confirmed_height: 10,
-          hash_by_height: { 7: hash_of('w1') }
-        }
+        [ACCOUNT_A]: { confirmed_height: 3, open_block: hash_of('w0') }
       }
+    })
+    const result = await run({ rows: [fork], rpc, store })
+
+    expect(store.deleted).to.deep.equal([fork.hash])
+    expect(result.lost_forks[0].node_hash).to.equal(hash_of('w0'))
+    expect(result.failure_reason).to.equal(null)
+  })
+
+  it('leaves a height-1 row unresolved when it is the open block', () => {
+    const row = make_row({ label: 'o4', height: 1, previous: ZERO_HASH })
+    expect(
+      decide_lost_fork({
+        row,
+        account_info: { confirmed_height: '3', open_block: row.hash }
+      }).lost_fork
+    ).to.equal(false)
+  })
+
+  it('proves a lost fork when the previous block has a different successor', async () => {
+    const fork = make_row({ label: 'f1', height: 7 })
+    const store = make_store()
+    const rpc = make_rpc({
+      states: { [fork.hash]: 'missing' },
+      ledger: parent_ledger({ parent_height: 6, successor: hash_of('w1') }),
+      accounts: { [ACCOUNT_A]: { confirmed_height: 10 } }
     })
     const result = await run({ rows: [fork], rpc, store })
 
@@ -201,54 +250,163 @@ describe('recheck-unconfirmed-blocks', () => {
     expect(result.failure_reason).to.equal(null)
   })
 
-  it('leaves a missing row unresolved when its account is behind its height', async () => {
+  it('looks up every previous hash in one blocks_info call', async () => {
+    const first = make_row({ label: 'l1', height: 7 })
+    const second = make_row({
+      label: 'l2',
+      account: ACCOUNT_B,
+      height: 7,
+      previous: hash_of('p9')
+    })
+    const rpc = make_rpc({
+      states: { [first.hash]: 'missing', [second.hash]: 'missing' },
+      ledger: {
+        ...parent_ledger({ parent_height: 6, successor: hash_of('w1') }),
+        [hash_of('p9')]: { height: 6, successor: hash_of('w2') }
+      },
+      accounts: {
+        [ACCOUNT_A]: { confirmed_height: 10 },
+        [ACCOUNT_B]: { confirmed_height: 10 }
+      }
+    })
+    const result = await run({
+      rows: [first, second],
+      rpc,
+      store: make_store()
+    })
+
+    expect(rpc.calls.blocks_info).to.equal(2)
+    expect(rpc.calls.account_info).to.equal(2)
+    expect(result.counts.blocks_proven_lost_fork_count).to.equal(2)
+  })
+
+  it('leaves a row unresolved when the successor is the row itself', async () => {
+    const row = make_row({ label: 's1', height: 7 })
+    const store = make_store()
+    const rpc = make_rpc({
+      states: { [row.hash]: 'missing' },
+      ledger: parent_ledger({ parent_height: 6, successor: row.hash }),
+      accounts: { [ACCOUNT_A]: { confirmed_height: 10 } }
+    })
+    const result = await run({ rows: [row], rpc, store })
+
+    expect(store.deleted).to.deep.equal([])
+    expect(result.unresolved_rows).to.deep.equal([row])
+  })
+
+  it('leaves a row unresolved when the previous block has no successor', async () => {
+    const row = make_row({ label: 's2', height: 7 })
+    const store = make_store()
+    const rpc = make_rpc({
+      states: { [row.hash]: 'missing' },
+      ledger: parent_ledger({ parent_height: 6, successor: ZERO_HASH }),
+      accounts: { [ACCOUNT_A]: { confirmed_height: 10 } }
+    })
+    const result = await run({ rows: [row], rpc, store })
+
+    expect(store.deleted).to.deep.equal([])
+    expect(result.unresolved_rows).to.deep.equal([row])
+  })
+
+  it('leaves a row unresolved when the previous block sits at the wrong height', async () => {
+    const row = make_row({ label: 's3', height: 7 })
+    const store = make_store()
+    const rpc = make_rpc({
+      states: { [row.hash]: 'missing' },
+      ledger: parent_ledger({ parent_height: 5, successor: hash_of('w3') }),
+      accounts: { [ACCOUNT_A]: { confirmed_height: 10 } }
+    })
+    const result = await run({ rows: [row], rpc, store })
+
+    expect(store.deleted).to.deep.equal([])
+    expect(result.unresolved_rows).to.deep.equal([row])
+  })
+
+  it('leaves a missing row unresolved when its account is cemented below its height', async () => {
     const row = make_row({ label: 'b1', height: 12 })
     const store = make_store()
     const rpc = make_rpc({
       states: { [row.hash]: 'missing' },
-      accounts: { [ACCOUNT_A]: { confirmed_height: 11, hash_by_height: {} } }
+      ledger: parent_ledger({ parent_height: 11, successor: hash_of('w4') }),
+      accounts: { [ACCOUNT_A]: { confirmed_height: 11 } }
     })
     const result = await run({ rows: [row], rpc, store })
 
-    expect(rpc.calls.account_history).to.equal(0)
     expect(store.deleted).to.deep.equal([])
     expect(result.counts.blocks_unresolved_missing_from_node_count).to.equal(1)
   })
 
-  it('refuses a fork proof when the node returns the same hash or the wrong height', () => {
-    const row = make_row({ label: 's1', height: 3 })
-    const account_info = { confirmed_height: '5' }
-    expect(
-      decide_lost_fork({
-        row,
-        account_info,
-        account_history: { history: [{ height: '3', hash: row.hash }] }
-      }).lost_fork
-    ).to.equal(false)
-    expect(
-      decide_lost_fork({
-        row,
-        account_info,
-        account_history: { history: [{ height: '4', hash: hash_of('z1') }] }
-      }).lost_fork
-    ).to.equal(false)
+  it('proves descendants of a fork proven earlier in the run, in height order', async () => {
+    const fork = make_row({ label: 'd1', height: 7 })
+    const child = make_row({ label: 'd2', height: 8, previous: fork.hash })
+    const grandchild = make_row({
+      label: 'd3',
+      height: 9,
+      previous: child.hash
+    })
+    const store = make_store()
+    const rpc = make_rpc({
+      states: {
+        [fork.hash]: 'missing',
+        [child.hash]: 'missing',
+        [grandchild.hash]: 'missing'
+      },
+      ledger: parent_ledger({ parent_height: 6, successor: hash_of('w5') }),
+      accounts: { [ACCOUNT_A]: { confirmed_height: 10 } }
+    })
+    // Rows arrive out of height order; the proof must still see the parent first.
+    const result = await run({ rows: [grandchild, child, fork], rpc, store })
+
+    expect(result.lost_forks.map((f) => f.hash)).to.deep.equal([
+      fork.hash,
+      child.hash,
+      grandchild.hash
+    ])
+    expect(result.lost_forks.map((f) => f.node_hash)).to.deep.equal([
+      hash_of('w5'),
+      null,
+      null
+    ])
+    expect(store.deleted).to.have.length(3)
+  })
+
+  it('leaves a descendant unresolved when its parent is not proven', async () => {
+    // The parent is missing too, but the node lacks the parent's previous,
+    // so the parent stays unresolved and so does the child.
+    const parent = make_row({ label: 'e2', height: 7, previous: hash_of('x9') })
+    const child = make_row({ label: 'e3', height: 8, previous: parent.hash })
+    const store = make_store()
+    const rpc = make_rpc({
+      states: { [parent.hash]: 'missing', [child.hash]: 'missing' },
+      accounts: { [ACCOUNT_A]: { confirmed_height: 10 } }
+    })
+    const result = await run({ rows: [parent, child], rpc, store })
+
+    expect(store.deleted).to.deep.equal([])
+    expect(result.unresolved_rows).to.deep.equal([parent, child])
   })
 
   it('refuses deletion over the guard but still applies confirmed marks', async () => {
     const fork_count = MAXIMUM_DELETIONS_PER_RUN + 1
-    const forks = Array.from({ length: fork_count }, (_, index) =>
-      make_row({ label: `f${index}x`, height: index + 1 })
-    )
+    // One proven by successor, the rest as its chain of descendants.
+    const forks = []
+    for (let index = 0; index < fork_count; index += 1) {
+      forks.push(
+        make_row({
+          label: `f${index}x`,
+          height: index + 2,
+          previous: index === 0 ? PARENT_HASH : forks[index - 1].hash
+        })
+      )
+    }
     const confirmed = make_row({ label: 'c9' })
-    const hash_by_height = Object.fromEntries(
-      forks.map((fork) => [fork.height, hash_of(`n${fork.height}x`)])
-    )
     const states = Object.fromEntries(forks.map((f) => [f.hash, 'missing']))
     states[confirmed.hash] = 'confirmed'
     const store = make_store()
     const rpc = make_rpc({
       states,
-      accounts: { [ACCOUNT_A]: { confirmed_height: 1000, hash_by_height } }
+      ledger: parent_ledger({ parent_height: 1, successor: hash_of('n1x') }),
+      accounts: { [ACCOUNT_A]: { confirmed_height: 1000 } }
     })
 
     const result = await run({ rows: [...forks, confirmed], rpc, store })
@@ -337,7 +495,7 @@ describe('recheck-unconfirmed-blocks', () => {
     let now = 0
     const rpc = make_rpc({
       states: { [confirmed.hash]: 'confirmed', [missing.hash]: 'missing' },
-      accounts: { [ACCOUNT_A]: { confirmed_height: 10, hash_by_height: {} } }
+      accounts: { [ACCOUNT_A]: { confirmed_height: 10 } }
     })
     const blocks_info = rpc.blocks_info
     rpc.blocks_info = async (args) => {
@@ -359,13 +517,12 @@ describe('recheck-unconfirmed-blocks', () => {
     )
   })
 
-  it('leaves a row unresolved when the node errors on its account history', async () => {
+  it('leaves a row unresolved when the node errors on its account', async () => {
     const row = make_row({ label: 'q1', height: 4 })
     const rpc = make_rpc({
       states: { [row.hash]: 'missing' },
-      accounts: { [ACCOUNT_A]: { confirmed_height: 9, hash_by_height: {} } }
+      ledger: parent_ledger({ parent_height: 3, successor: hash_of('w6') })
     })
-    rpc.account_history = async () => ({ error: 'Internal server error' })
     const store = make_store()
     const result = await run({ rows: [row], rpc, store })
     expect(store.deleted).to.deep.equal([])
@@ -390,12 +547,8 @@ describe('recheck-unconfirmed-blocks', () => {
     }
     const rpc = make_rpc({
       states: { [confirmed.hash]: 'confirmed', [fork.hash]: 'missing' },
-      accounts: {
-        [ACCOUNT_A]: {
-          confirmed_height: 10,
-          hash_by_height: { 7: hash_of('v1') }
-        }
-      }
+      ledger: parent_ledger({ parent_height: 6, successor: hash_of('v1') }),
+      accounts: { [ACCOUNT_A]: { confirmed_height: 10 } }
     })
     const result = await run({ rows: [confirmed, fork], rpc, store })
     expect(result.counts.blocks_marked_confirmed_count).to.equal(1)

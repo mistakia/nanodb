@@ -117,27 +117,6 @@ export const getAccountInfo = ({ account, timeout_ms, max_retries }) => {
   return rpc_request({ ...options, timeout_ms, max_retries })
 }
 
-export const getAccountHistory = ({
-  account,
-  count = 1,
-  offset,
-  reverse = false,
-  raw = false,
-  timeout_ms,
-  max_retries
-}) => {
-  const data = {
-    action: 'account_history',
-    account,
-    count,
-    offset,
-    reverse,
-    raw
-  }
-  const options = rpc_request_options(data)
-  return rpc_request({ ...options, timeout_ms, max_retries })
-}
-
 export const getChain = ({ block, count }) => {
   const data = {
     action: 'chain',
